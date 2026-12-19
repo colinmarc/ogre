@@ -9,7 +9,7 @@ use gpui_kit::component::{
         DiffInlineUnit, DiffLinePosition, DiffLineRange, DiffMode, DiffSide, DiffState,
     },
     h_flex,
-    resizable::{resizable_panel, v_resizable},
+    resizable::{h_resizable, resizable_panel, v_resizable},
     v_flex,
 };
 use gpui_kit::{
@@ -88,6 +88,12 @@ pub struct Review {
     pub(super) submitting: bool,
     pub(super) submit_dialog: Option<Entity<super::submit::SubmitDialog>>,
     pub(super) submit_subscription: Option<Subscription>,
+    /// The files as parsed, before language overrides are applied.
+    pub(super) base_files: Vec<DiffFile>,
+    /// Highlighting languages the user picked, by path.
+    pub(super) language_overrides: HashMap<String, SharedString>,
+    /// The file shown in the Markdown preview pane.
+    pub(super) markdown_preview: Option<SharedString>,
     _load_task: Task<()>,
     _sources_task: Task<()>,
     _subscriptions: Vec<Subscription>,
@@ -118,7 +124,11 @@ impl Review {
         cx: &mut Context<Self>,
     ) -> Self {
         let settings = &cx.global::<super::Settings>().config;
-        let mode = match settings.diff {
+        let layout = store.diff_layout().unwrap_or_else(|error| {
+            log::warn!("loading diff layout failed: {error:#}");
+            None
+        });
+        let mode = match layout.unwrap_or(settings.diff) {
             crate::config::DiffLayout::Split => DiffMode::Split,
             crate::config::DiffLayout::Unified => DiffMode::Unified,
         };
@@ -190,6 +200,9 @@ impl Review {
             submitting: false,
             submit_dialog: None,
             submit_subscription: None,
+            base_files: Vec::new(),
+            language_overrides: HashMap::new(),
+            markdown_preview: None,
             _load_task: Task::ready(()),
             _sources_task: Task::ready(()),
             _subscriptions: subscriptions,
@@ -399,6 +412,9 @@ impl Review {
                     .filter(|file| self.viewed.get(&file.path) == Some(&file.blob_sha))
                     .map(|file| file.path.clone())
                     .collect();
+                let shown = self.with_language_overrides(&files);
+                self.base_files = files;
+                let files = shown;
                 self.diff.update(cx, |state, cx| {
                     state.set_files(files, cx);
                     for path in &collapsed {
@@ -799,6 +815,14 @@ impl Review {
         } else {
             DiffMode::Unified
         };
+        let layout = if split {
+            crate::config::DiffLayout::Split
+        } else {
+            crate::config::DiffLayout::Unified
+        };
+        if let Err(error) = self.store.set_diff_layout(layout) {
+            log::warn!("saving diff layout failed: {error:#}");
+        }
         self.diff.update(cx, |state, cx| state.set_mode(mode, cx));
         if let Some(peek) = &self.peek {
             peek.diff.update(cx, |state, cx| state.set_mode(mode, cx));
@@ -1120,6 +1144,9 @@ impl Review {
                 .collect()
         });
         let header_entity = this.clone();
+        let detected = self.detected_languages();
+        let overrides = Arc::new(self.language_overrides.clone());
+        let previewing = self.markdown_preview.clone();
         let mut decorations = self.lsp.decorations();
         decorations.extend(self.rebased_decorations(cx));
         let mut span_highlights = self.lsp.span_highlights();
@@ -1143,32 +1170,43 @@ impl Review {
                     .as_ref()
                     .is_some_and(|f| viewed.get(&f.path) == Some(&f.blob_sha));
                 let entity = header_entity.clone();
-                h_flex().gap_1().when(changed.is_some(), |this| {
-                    this.child(
-                        Button::new(SharedString::from(format!("viewed-{path}")))
-                            .ghost()
-                            .xsmall()
-                            .icon(if is_viewed {
-                                Icon::new(gpui_kit::assets::IconName::SquareCheck)
-                            } else {
-                                Icon::new(IconName::Square)
-                            })
-                            .label("Viewed")
-                            .toggled(is_viewed)
-                            .text_color(if is_viewed {
-                                cx.theme().success
-                            } else {
-                                cx.theme().muted_foreground
-                            })
-                            .on_click(move |_, _, cx| {
-                                if let Some(file) = changed.clone() {
-                                    let _ = entity.update(cx, |this, cx| {
-                                        this.set_viewed(&file, !is_viewed, cx)
-                                    });
-                                }
-                            }),
-                    )
-                })
+                let controls = super::syntax::render_file_controls(
+                    file,
+                    detected.get(file.path()).cloned(),
+                    overrides.contains_key(&path),
+                    previewing.as_ref() == Some(file.path()),
+                    entity.clone(),
+                    cx,
+                );
+                h_flex()
+                    .gap_1()
+                    .child(controls)
+                    .when(changed.is_some(), |this| {
+                        this.child(
+                            Button::new(SharedString::from(format!("viewed-{path}")))
+                                .ghost()
+                                .xsmall()
+                                .icon(if is_viewed {
+                                    Icon::new(gpui_kit::assets::IconName::SquareCheck)
+                                } else {
+                                    Icon::new(IconName::Square)
+                                })
+                                .label("Viewed")
+                                .toggled(is_viewed)
+                                .text_color(if is_viewed {
+                                    cx.theme().success
+                                } else {
+                                    cx.theme().muted_foreground
+                                })
+                                .on_click(move |_, _, cx| {
+                                    if let Some(file) = changed.clone() {
+                                        let _ = entity.update(cx, |this, cx| {
+                                            this.set_viewed(&file, !is_viewed, cx)
+                                        });
+                                    }
+                                }),
+                        )
+                    })
             })
             .on_add_annotation(move |range, window, cx| {
                 let range = range.clone();
@@ -1300,6 +1338,7 @@ impl Render for Review {
             .then(|| self.render_header(window, cx))
             .flatten();
         let peek = self.render_peek(cx);
+        let preview = self.render_markdown_preview(cx);
         let banner = self.render_revision_banner(cx);
         let search = self.render_search_bar(cx);
         let diff = self.render_diff(cx);
@@ -1313,22 +1352,38 @@ impl Render for Review {
             .when_some(banner, |this, banner| this.child(banner))
             .when_some(search, |this, search| this.child(search))
             .child(div().flex_1().min_h_0().min_w_0().map(|container| {
-                match peek {
-                    Some(peek) => container.child(
-                        v_resizable("review-peek")
+                let main = match peek {
+                    Some(peek) => v_resizable("review-peek")
+                        .child(
+                            resizable_panel()
+                                .size_range(rem * 10. ..rem * 400.)
+                                .child(diff),
+                        )
+                        .child(
+                            resizable_panel()
+                                .size(rem * 24.)
+                                .size_range(rem * 6. ..rem * 80.)
+                                .child(peek),
+                        )
+                        .into_any_element(),
+                    None => diff,
+                };
+                match preview {
+                    Some(preview) => container.child(
+                        h_resizable("review-markdown-preview")
                             .child(
                                 resizable_panel()
-                                    .size_range(rem * 10. ..rem * 400.)
-                                    .child(diff),
+                                    .size_range(rem * 16. ..rem * 400.)
+                                    .child(main),
                             )
                             .child(
                                 resizable_panel()
-                                    .size(rem * 24.)
-                                    .size_range(rem * 6. ..rem * 80.)
-                                    .child(peek),
+                                    .size(rem * 36.)
+                                    .size_range(rem * 16. ..rem * 120.)
+                                    .child(preview),
                             ),
                     ),
-                    None => container.child(diff),
+                    None => container.child(main),
                 }
             }))
             .when_some(hover, |this, hover| this.child(hover))

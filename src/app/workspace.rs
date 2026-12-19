@@ -590,6 +590,9 @@ impl Render for Workspace {
             .on_action(cx.listener(|this, _: &UnifiedMode, _, cx| {
                 this.with_review(cx, |r, cx| r.set_split(false, cx))
             }))
+            .on_action(cx.listener(|this, _: &ToggleMarkdownPreview, _, cx| {
+                this.with_review(cx, |r, cx| r.toggle_markdown_preview(cx))
+            }))
             .on_action(cx.listener(|this, _: &ToggleWrap, _, cx| {
                 this.with_review(cx, |r, cx| r.toggle_wrap(cx))
             }))

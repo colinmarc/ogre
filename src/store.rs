@@ -6,6 +6,7 @@ use anyhow::{Context as _, Result};
 use jiff::{SignedDuration, Timestamp};
 use rusqlite::{Connection, OptionalExtension as _, params};
 
+use crate::config::DiffLayout;
 use crate::model::{DraftComment, PullRef, ReviewVerdict, Side};
 
 const VISIT_ROTATION: SignedDuration = SignedDuration::from_mins(20);
@@ -364,6 +365,47 @@ impl Store {
         })
     }
 
+    /// The diff layout last chosen in the app, if any. Overrides the
+    /// `diff` default from the config file.
+    pub fn diff_layout(&self) -> Result<Option<DiffLayout>> {
+        Ok(self
+            .preference("diff_layout")?
+            .and_then(|value| match value.as_str() {
+                "split" => Some(DiffLayout::Split),
+                "unified" => Some(DiffLayout::Unified),
+                _ => None,
+            }))
+    }
+
+    pub fn set_diff_layout(&self, layout: DiffLayout) -> Result<()> {
+        let value = match layout {
+            DiffLayout::Split => "split",
+            DiffLayout::Unified => "unified",
+        };
+        self.set_preference("diff_layout", value)
+    }
+
+    fn preference(&self, key: &str) -> Result<Option<String>> {
+        self.with(|c| {
+            Ok(c.query_row(
+                "SELECT value FROM preferences WHERE key = ?1",
+                params![key],
+                |row| row.get::<_, String>(0),
+            )
+            .optional()?)
+        })
+    }
+
+    fn set_preference(&self, key: &str, value: &str) -> Result<()> {
+        self.with(|c| {
+            c.execute(
+                "INSERT OR REPLACE INTO preferences (key, value) VALUES (?1, ?2)",
+                params![key, value],
+            )?;
+            Ok(())
+        })
+    }
+
     pub fn save_draft_review(&self, pull: &PullRef, review: &DraftReview) -> Result<()> {
         let key = pull.to_string();
         self.with(|c| {
@@ -418,6 +460,10 @@ CREATE TABLE IF NOT EXISTS ignored (
     pull TEXT PRIMARY KEY,
     ignored_at TEXT NOT NULL
 );
+CREATE TABLE IF NOT EXISTS preferences (
+    key TEXT PRIMARY KEY,
+    value TEXT NOT NULL
+);
 "#;
 
 #[cfg(test)]
@@ -439,6 +485,17 @@ mod tests {
         assert!(visit.previous_opened_at.is_none());
         let again = store.record_visit(&pull(), "abc")?;
         assert!(again.previous_opened_at.is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn diff_layout_round_trip() -> Result<()> {
+        let store = Store::open_in_memory()?;
+        assert_eq!(store.diff_layout()?, None);
+        store.set_diff_layout(DiffLayout::Unified)?;
+        assert_eq!(store.diff_layout()?, Some(DiffLayout::Unified));
+        store.set_diff_layout(DiffLayout::Split)?;
+        assert_eq!(store.diff_layout()?, Some(DiffLayout::Split));
         Ok(())
     }
 

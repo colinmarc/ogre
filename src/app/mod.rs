@@ -1,5 +1,6 @@
 mod comments;
 mod conversation;
+mod dock;
 mod files;
 mod format;
 mod header;
@@ -13,6 +14,7 @@ mod review;
 mod revisions;
 mod search;
 mod submit;
+mod syntax;
 mod theming;
 mod workspace;
 
@@ -91,6 +93,7 @@ gpui_kit::actions!(
         IgnorePull,
         ToggleIgnoredPulls,
         ToggleRebased,
+        ToggleMarkdownPreview,
     ]
 );
 
@@ -140,6 +143,7 @@ gpui_kit::assets::icon_assets!(
         Sparkles,
         Layers,
         ListChecks,
+        BookOpen,
     ]
 );
 
@@ -182,6 +186,7 @@ const DEFAULT_KEYS: &[(&str, &str)] = &[
     ("primary-shift-c", "copy_pull_url"),
     ("primary-shift-l", "start_language_server"),
     ("primary-shift-r", "mark_inbox_read"),
+    ("primary-shift-v", "toggle_markdown_preview"),
     ("primary-,", "open_config"),
     ("primary-[", "back"),
     ("escape", "escape"),
@@ -278,6 +283,7 @@ action_table! {
     "find" => Find,
     "ignore_pull" => IgnorePull,
     "toggle_rebased" => ToggleRebased,
+    "toggle_markdown_preview" => ToggleMarkdownPreview,
     "toggle_ignored_pulls" => ToggleIgnoredPulls,
     "discard_review" => DiscardReview,
     "next_commit" => NextCommit,
@@ -368,6 +374,7 @@ pub fn run(client: Client, store: Store, config: crate::config::Config, initial:
     gpui_kit::application().with_assets(Assets).run(move |cx| {
         gpui_kit::init(cx);
         cx.set_http_client(http::UreqClient::new());
+        dock::set_icon();
         let resolved = theming::install(&config, cx);
         if let Some(note) = &resolved.note {
             log::warn!("{note}");

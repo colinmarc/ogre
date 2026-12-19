@@ -62,6 +62,7 @@ pub fn install(cx: &mut App) {
                 MenuItem::action("Unified Diff", UnifiedMode),
                 MenuItem::action("Wrap Long Lines", ToggleWrap),
                 MenuItem::action("Line Numbers", ToggleLineNumbers),
+                MenuItem::action("Markdown Preview", ToggleMarkdownPreview),
                 MenuItem::action("Expand Unchanged Lines", ExpandContext),
                 MenuItem::action("Collapse Unchanged Lines", CollapseContext),
                 MenuItem::separator(),

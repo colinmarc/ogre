@@ -94,6 +94,11 @@ fn commands(has_review: bool) -> Vec<Entry> {
             command("Toggle soft wrap", ToggleWrap, &["long lines"]),
             command("Toggle line numbers", ToggleLineNumbers, &[]),
             command(
+                "Toggle Markdown preview",
+                ToggleMarkdownPreview,
+                &["render", "readme", "docs"],
+            ),
+            command(
                 "Expand all context",
                 ExpandContext,
                 &["unchanged lines", "whole file"],
