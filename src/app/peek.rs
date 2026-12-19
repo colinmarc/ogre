@@ -5,8 +5,8 @@ use gpui_kit::component::{
     h_flex, v_flex,
 };
 use gpui_kit::{
-    AnyElement, Context, Entity, IntoElement, ParentElement as _, SharedString, Styled as _,
-    Window, div, prelude::FluentBuilder as _,
+    AnyElement, Context, Entity, Focusable as _, IntoElement, ParentElement as _, SharedString,
+    Styled as _, Window, div, prelude::FluentBuilder as _,
 };
 
 use super::review::Review;
@@ -49,6 +49,11 @@ impl<T> PeekStack<T> {
         self.history.len()
     }
 
+    /// The peeks `back` can return to, oldest first.
+    pub fn history(&self) -> &[T] {
+        &self.history
+    }
+
     /// Shows `peek`, keeping the one it replaces to go back to.
     pub fn show(&mut self, peek: T) {
         if let Some(previous) = self.current.replace(peek) {
@@ -80,8 +85,16 @@ impl Review {
     }
 
     pub fn back(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        // The peek being left takes its diff out of the window. If that diff
+        // has focus, keys would stop reaching the app's bindings.
+        let focused = self
+            .peeks
+            .current()
+            .is_some_and(|peek| peek.diff.read(cx).focus_handle(cx).is_focused(window));
         if !self.peeks.back() {
             self.focus_diff(window, cx);
+        } else if focused && let Some(peek) = self.peeks.current() {
+            peek.diff.read(cx).focus_handle(cx).focus(window, cx);
         }
         cx.notify();
     }
@@ -91,8 +104,23 @@ impl Review {
         cx.notify();
     }
 
-    pub(super) fn render_peek(&mut self, cx: &mut Context<Self>) -> Option<AnyElement> {
+    pub(super) fn render_peek(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
         let peek = self.peeks.current()?;
+        // A peek opened from inside another replaces the diff that was
+        // clicked, which keeps focus but is no longer in the window. Keys
+        // would stop reaching the app's bindings, so focus follows the peek.
+        if self
+            .peeks
+            .history()
+            .iter()
+            .any(|earlier| earlier.diff.read(cx).focus_handle(cx).is_focused(window))
+        {
+            peek.diff.read(cx).focus_handle(cx).focus(window, cx);
+        }
         let title = peek.title.clone();
         let history = self.peeks.depth();
         let multi_file = peek.diff.read(cx).files().len() > 1;

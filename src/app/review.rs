@@ -1221,7 +1221,7 @@ impl Render for Review {
             .header_visible
             .then(|| self.render_header(window, cx))
             .flatten();
-        let peek = self.render_peek(cx);
+        let peek = self.render_peek(window, cx);
         let banner = self.render_revision_banner(cx);
         let search = self.render_search_bar(cx);
         let diff = self.render_diff(cx);
