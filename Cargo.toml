@@ -1,0 +1,34 @@
+[package]
+name = "ogre"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+gpui-kit = { version = "1.0.0", features = ["tree-sitter-rust", "tree-sitter-toml", "tree-sitter-markdown", "tree-sitter-javascript", "tree-sitter-typescript", "tree-sitter-tsx", "tree-sitter-python", "tree-sitter-go", "tree-sitter-yaml", "tree-sitter-bash", "tree-sitter-c", "tree-sitter-cpp", "tree-sitter-css", "tree-sitter-html", "tree-sitter-diff", "tree-sitter-proto", "tree-sitter-sql", "tree-sitter-zig", "tree-sitter-swift", "tree-sitter-ruby", "tree-sitter-java", "tree-sitter-kotlin", "tree-sitter-lua", "tree-sitter-make", "tree-sitter-cmake", "tree-sitter-elixir", "tree-sitter-scala", "tree-sitter-php", "tree-sitter-csharp"] }
+anyhow = "1"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+ureq = { version = "3", features = ["json", "rustls", "gzip"] }
+rusqlite = { version = "0.37", features = ["bundled"] }
+clap = { version = "4", features = ["derive"] }
+similar = "2"
+jiff = { version = "0.2", features = ["serde"] }
+lsp-types = "0.97"
+flate2 = "1"
+tar = "0.4"
+dirs = "6"
+smol = "2"
+futures = "0.3"
+toml = "0.9"
+json5 = "0.4"
+log = "0.4"
+env_logger = "0.11"
+
+[features]
+driver = ["gpui-kit/driver"]
+
+[profile.dev]
+opt-level = 1
+
+[profile.dev.package."*"]
+opt-level = 2

@@ -1,0 +1,905 @@
+use std::collections::{HashMap, HashSet};
+use std::rc::Rc;
+use std::sync::Arc;
+
+use gpui_kit::component::{
+    ActiveTheme as _, Disableable as _, Icon, IconName, Sizable as _, StyledExt as _,
+    button::{Button, ButtonVariants as _},
+    diff::{DiffAnnotation, DiffLinePosition},
+    h_flex,
+    input::{Escape as InputEscape, InputEvent, Textarea, TextareaState},
+    kbd::Kbd,
+    text::TextView,
+    v_flex,
+};
+use gpui_kit::{
+    AnyElement, App, AppContext as _, Context, Entity, InteractiveElement as _, IntoElement,
+    ParentElement as _, SharedString, StatefulInteractiveElement as _, Styled as _,
+    StyledImage as _, Subscription, WeakEntity, Window, div, prelude::FluentBuilder as _,
+};
+use jiff::Timestamp;
+
+use super::format::{absolute, relative};
+use super::review::{Review, ReviewEvent, diff_side};
+use crate::model::{DraftComment, Side, Thread};
+
+#[derive(Clone, Debug)]
+pub enum EditorTarget {
+    New {
+        path: String,
+        side: Side,
+        start_line: Option<u64>,
+        line: u64,
+    },
+    Reply {
+        thread_node_id: String,
+        path: String,
+        side: Side,
+        line: Option<u64>,
+    },
+    EditDraft {
+        draft_id: i64,
+    },
+}
+
+pub struct CommentEditor {
+    pub textarea: Entity<TextareaState>,
+    pub target: EditorTarget,
+    _subscription: Subscription,
+}
+
+impl CommentEditor {
+    pub fn new(
+        target: EditorTarget,
+        initial: String,
+        window: &mut Window,
+        cx: &mut Context<Review>,
+    ) -> Self {
+        let textarea = cx.new(|cx| {
+            TextareaState::new(window, cx)
+                .auto_grow(3, 14)
+                .placeholder("Leave a comment… (Markdown)")
+        });
+        textarea.update(cx, |state, cx| {
+            if !initial.is_empty() {
+                state.set_value(initial, window, cx);
+            }
+            state.focus(window, cx);
+        });
+        let subscription = cx.subscribe_in(
+            &textarea,
+            window,
+            |this, _, event: &InputEvent, window, cx| {
+                if let InputEvent::PressEnter {
+                    secondary: true, ..
+                } = event
+                {
+                    this.save_comment(window, cx);
+                }
+            },
+        );
+        Self {
+            textarea,
+            target,
+            _subscription: subscription,
+        }
+    }
+}
+
+pub struct AnnotationModel {
+    review: WeakEntity<Review>,
+    threads: Arc<Vec<Thread>>,
+    thread_index: HashMap<String, usize>,
+    drafts: Arc<Vec<DraftComment>>,
+    editor: Option<(Entity<TextareaState>, EditorTarget)>,
+    viewer: String,
+    viewer_avatar: Option<String>,
+    since: Option<Timestamp>,
+    busy: Arc<HashSet<String>>,
+    submitting: bool,
+    anchors: Anchors,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Anchors {
+    All,
+    HeadOnly,
+    None,
+}
+
+const EDITOR_ID: &str = "comment-editor";
+
+impl AnnotationModel {
+    pub fn build(review: &Review, cx: &Context<Review>) -> Rc<Self> {
+        let thread_index = review
+            .threads
+            .iter()
+            .enumerate()
+            .map(|(ix, thread)| (thread.node_id.clone(), ix))
+            .collect();
+        Rc::new(Self {
+            review: cx.entity().downgrade(),
+            threads: review.threads.clone(),
+            thread_index,
+            drafts: review.drafts.clone(),
+            editor: review
+                .editor
+                .as_ref()
+                .map(|editor| (editor.textarea.clone(), editor.target.clone())),
+            viewer: review
+                .loaded
+                .as_ref()
+                .map(|loaded| loaded.pull.viewer.clone())
+                .unwrap_or_default(),
+            viewer_avatar: review
+                .loaded
+                .as_ref()
+                .and_then(|loaded| loaded.pull.viewer_avatar.clone()),
+            since: review
+                .loaded
+                .as_ref()
+                .and_then(|loaded| loaded.visit.previous_opened_at),
+            busy: review.busy_threads.clone(),
+            submitting: review.submitting,
+            anchors: if review.revision.is_none() {
+                Anchors::All
+            } else if review.revision_shows_head() {
+                Anchors::HeadOnly
+            } else {
+                Anchors::None
+            },
+        })
+    }
+
+    fn anchored(&self, side: Side) -> bool {
+        match self.anchors {
+            Anchors::All => true,
+            Anchors::HeadOnly => side == Side::Right,
+            Anchors::None => false,
+        }
+    }
+
+    pub fn annotations(&self) -> Vec<DiffAnnotation> {
+        let mut annotations = Vec::new();
+        for thread in self.threads.iter() {
+            if !self.anchored(thread.side)
+                || (self.anchors == Anchors::HeadOnly && thread.line.is_none())
+            {
+                continue;
+            }
+            let id = SharedString::from(thread.node_id.clone());
+            match thread.line {
+                Some(line) => annotations.push(DiffAnnotation::line(
+                    id,
+                    DiffLinePosition::new(
+                        thread.path.clone(),
+                        diff_side(thread.side),
+                        line as usize,
+                    ),
+                )),
+                None => annotations.push(DiffAnnotation::file(id, thread.path.clone())),
+            }
+        }
+        for draft in self.drafts.iter() {
+            if draft.reply_to.is_some() || !self.anchored(draft.side) {
+                continue;
+            }
+            annotations.push(DiffAnnotation::line(
+                SharedString::from(format!("draft-{}", draft.id)),
+                DiffLinePosition::new(
+                    draft.path.clone(),
+                    diff_side(draft.side),
+                    draft.line as usize,
+                ),
+            ));
+        }
+        if let Some((
+            _,
+            EditorTarget::New {
+                path, side, line, ..
+            },
+        )) = &self.editor
+        {
+            annotations.push(DiffAnnotation::line(
+                EDITOR_ID,
+                DiffLinePosition::new(path.clone(), diff_side(*side), *line as usize),
+            ));
+        }
+        annotations
+    }
+
+    pub fn render(
+        &self,
+        annotation: &DiffAnnotation,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> AnyElement {
+        let id = annotation.id().to_string();
+        let (_, file_name) = super::format::split_path(annotation.path());
+        let location = annotation
+            .position()
+            .map(|p| format!("{file_name}:{}", p.line()))
+            .unwrap_or_else(|| file_name.to_string());
+        let accent = cx.theme().primary;
+        let (content, kind, color) = if id == EDITOR_ID {
+            (self.render_editor(None, window, cx), "New comment", accent)
+        } else if let Some(draft_id) = id
+            .strip_prefix("draft-")
+            .and_then(|s| s.parse::<i64>().ok())
+        {
+            match self.drafts.iter().find(|d| d.id == draft_id) {
+                Some(draft) => (
+                    self.render_draft(draft, window, cx),
+                    "Pending comment",
+                    accent,
+                ),
+                None => return div().into_any_element(),
+            }
+        } else if let Some(&ix) = self.thread_index.get(&id) {
+            let thread = &self.threads[ix];
+            let kind = if thread.resolved {
+                "Resolved thread"
+            } else if thread.outdated {
+                "Outdated thread"
+            } else {
+                "Thread"
+            };
+            let color = if thread.resolved || thread.outdated {
+                cx.theme().muted_foreground
+            } else {
+                cx.theme().info
+            };
+            (self.render_thread(thread, window, cx), kind, color)
+        } else {
+            return div().into_any_element();
+        };
+        let count = self
+            .thread_index
+            .get(&id)
+            .map(|&ix| self.threads[ix].comments.len())
+            .unwrap_or(0);
+        div()
+            .w_full()
+            .py_1p5()
+            .font_family(cx.theme().font_family.clone())
+            .child(
+                v_flex()
+                    .w_full()
+                    .max_w(gpui_kit::rems(64.))
+                    .border_y_1()
+                    .border_color(cx.theme().border)
+                    .bg(cx.theme().sidebar)
+                    .child(
+                        h_flex()
+                            .h_7()
+                            .px_3()
+                            .gap_2()
+                            .border_b_1()
+                            .border_color(cx.theme().border)
+                            .text_xs()
+                            .text_color(cx.theme().muted_foreground)
+                            .child(div().size_1p5().rounded_full().bg(color))
+                            .child(
+                                div()
+                                    .font_medium()
+                                    .text_color(cx.theme().foreground)
+                                    .child(kind),
+                            )
+                            .when(count > 1, |this| this.child(format!("{count} comments")))
+                            .child(div().flex_1())
+                            .child(
+                                div()
+                                    .font_family(cx.theme().mono_font_family.clone())
+                                    .child(location),
+                            ),
+                    )
+                    .child(content),
+            )
+            .into_any_element()
+    }
+
+    fn is_new(&self, at: Timestamp, author: &str) -> bool {
+        self.since.is_some_and(|since| at > since) && author != self.viewer
+    }
+
+    fn render_thread(&self, thread: &Thread, window: &mut Window, cx: &mut App) -> AnyElement {
+        let node_id = thread.node_id.clone();
+        let replying = matches!(
+            &self.editor,
+            Some((_, EditorTarget::Reply { thread_node_id, .. })) if thread_node_id == &node_id
+        );
+        let busy = self.busy.contains(&node_id);
+        let review = self.review.clone();
+        let resolve_review = self.review.clone();
+        let resolved = thread.resolved;
+        let reply_draft = self
+            .drafts
+            .iter()
+            .find(|d| d.reply_to.as_deref() == Some(node_id.as_str()))
+            .cloned();
+        let excerpt = thread
+            .outdated
+            .then(|| thread.comments.first().and_then(|c| c.diff_hunk.clone()))
+            .flatten();
+        v_flex()
+            .w_full()
+            .when_some(excerpt, |this, hunk| {
+                this.child(render_excerpt(&hunk, thread.original_line, cx))
+            })
+            .children(thread.comments.iter().enumerate().map(|(ix, comment)| {
+                let is_new = self.is_new(comment.created_at, &comment.author);
+                self.render_comment(
+                    &comment.node_id,
+                    &comment.author,
+                    comment.author_avatar.as_deref(),
+                    &comment.body,
+                    comment.created_at,
+                    is_new,
+                    ix > 0,
+                    None,
+                    window,
+                    cx,
+                )
+            }))
+            .when_some(reply_draft, |this, draft| {
+                this.child(self.render_draft_inner(&draft, true, window, cx))
+            })
+            .child(if replying {
+                self.render_editor(Some(&node_id), window, cx)
+            } else {
+                h_flex()
+                    .px_3()
+                    .py_2()
+                    .gap_2()
+                    .border_t_1()
+                    .border_color(cx.theme().border)
+                    .child(
+                        Button::new(SharedString::from(format!("reply-{node_id}")))
+                            .ghost()
+                            .xsmall()
+                            .icon(gpui_kit::assets::IconName::Reply)
+                            .label("Reply")
+                            .on_click({
+                                let node_id = node_id.clone();
+                                let thread = thread.clone();
+                                move |_, window, cx| {
+                                    let target = EditorTarget::Reply {
+                                        thread_node_id: node_id.clone(),
+                                        path: thread.path.clone(),
+                                        side: thread.side,
+                                        line: thread.line,
+                                    };
+                                    let _ = review.update(cx, |this, cx| {
+                                        this.open_editor(target, String::new(), window, cx)
+                                    });
+                                }
+                            }),
+                    )
+                    .child(div().flex_1())
+                    .child(
+                        Button::new(SharedString::from(format!("resolve-{node_id}")))
+                            .ghost()
+                            .xsmall()
+                            .icon(if resolved {
+                                Icon::new(IconName::Undo)
+                            } else {
+                                Icon::new(IconName::CircleCheck)
+                            })
+                            .label(if resolved { "Unresolve" } else { "Resolve" })
+                            .loading(busy)
+                            .disabled(busy)
+                            .on_click({
+                                let node_id = node_id.clone();
+                                move |_, _, cx| {
+                                    let _ = resolve_review.update(cx, |this, cx| {
+                                        this.set_thread_resolved(node_id.clone(), !resolved, cx)
+                                    });
+                                }
+                            }),
+                    )
+                    .into_any_element()
+            })
+            .into_any_element()
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn render_comment(
+        &self,
+        id: &str,
+        author: &str,
+        avatar_url: Option<&str>,
+        body: &str,
+        at: Timestamp,
+        is_new: bool,
+        divider: bool,
+        badge: Option<&'static str>,
+        _window: &mut Window,
+        cx: &mut App,
+    ) -> AnyElement {
+        let muted = cx.theme().muted_foreground;
+        h_flex()
+            .w_full()
+            .items_start()
+            .px_3()
+            .py_2p5()
+            .gap_2p5()
+            .when(divider, |this| {
+                this.border_t_1().border_color(cx.theme().border)
+            })
+            .when(is_new, |this| {
+                this.border_l_2().border_color(cx.theme().primary)
+            })
+            .child(avatar(author, avatar_url, cx))
+            .child(
+                v_flex()
+                    .flex_1()
+                    .min_w_0()
+                    .gap_1()
+                    .child(
+                        h_flex()
+                            .gap_2()
+                            .text_xs()
+                            .child(div().font_medium().text_sm().child(author.to_string()))
+                            .child(
+                                div()
+                                    .id(SharedString::from(format!("when-{id}")))
+                                    .text_color(muted)
+                                    .tooltip({
+                                        let when = absolute(at);
+                                        move |window, cx| {
+                                            gpui_kit::component::tooltip::Tooltip::new(when.clone())
+                                                .build(window, cx)
+                                        }
+                                    })
+                                    .child(format!("{} ago", relative(at))),
+                            )
+                            .when(is_new, |this| {
+                                this.child(
+                                    div()
+                                        .font_medium()
+                                        .text_color(cx.theme().primary)
+                                        .child("new"),
+                                )
+                            })
+                            .when_some(badge, |this, badge| {
+                                this.child(
+                                    div()
+                                        .px_1p5()
+                                        .rounded_full()
+                                        .bg(cx.theme().primary.opacity(0.14))
+                                        .text_color(cx.theme().primary)
+                                        .font_medium()
+                                        .child(badge),
+                                )
+                            }),
+                    )
+                    .child(
+                        div().text_sm().child(
+                            TextView::markdown(
+                                SharedString::from(format!("md-{id}")),
+                                body.to_string(),
+                            )
+                            .selectable(true),
+                        ),
+                    ),
+            )
+            .into_any_element()
+    }
+
+    fn render_draft(&self, draft: &DraftComment, window: &mut Window, cx: &mut App) -> AnyElement {
+        self.render_draft_inner(draft, false, window, cx)
+    }
+
+    fn render_draft_inner(
+        &self,
+        draft: &DraftComment,
+        in_thread: bool,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> AnyElement {
+        let editing = matches!(
+            &self.editor,
+            Some((_, EditorTarget::EditDraft { draft_id })) if *draft_id == draft.id
+        );
+        if editing {
+            return self.render_editor(None, window, cx);
+        }
+        let review = self.review.clone();
+        let delete_review = self.review.clone();
+        let draft_id = draft.id;
+        let body = draft.body.clone();
+        v_flex()
+            .w_full()
+            .when(in_thread, |this| {
+                this.border_t_1().border_color(cx.theme().border)
+            })
+            .child(self.render_comment(
+                &format!("draft-{draft_id}"),
+                &self.viewer,
+                self.viewer_avatar.as_deref(),
+                &draft.body,
+                draft.created_at,
+                false,
+                false,
+                Some("pending"),
+                window,
+                cx,
+            ))
+            .child(
+                h_flex()
+                    .px_3()
+                    .pb_2()
+                    .gap_1()
+                    .child(
+                        Button::new(SharedString::from(format!("edit-draft-{draft_id}")))
+                            .ghost()
+                            .xsmall()
+                            .icon(gpui_kit::assets::IconName::Pencil)
+                            .label("Edit")
+                            .disabled(self.submitting)
+                            .on_click(move |_, window, cx| {
+                                let _ = review.update(cx, |this, cx| {
+                                    this.open_editor(
+                                        EditorTarget::EditDraft { draft_id },
+                                        body.clone(),
+                                        window,
+                                        cx,
+                                    )
+                                });
+                            }),
+                    )
+                    .child(
+                        Button::new(SharedString::from(format!("delete-draft-{draft_id}")))
+                            .ghost()
+                            .xsmall()
+                            .icon(gpui_kit::assets::IconName::Trash)
+                            .label("Delete")
+                            .disabled(self.submitting)
+                            .on_click(move |_, window, cx| {
+                                let _ = delete_review
+                                    .update(cx, |this, cx| this.delete_draft(draft_id, window, cx));
+                            }),
+                    ),
+            )
+            .into_any_element()
+    }
+
+    fn render_editor(
+        &self,
+        thread: Option<&str>,
+        _window: &mut Window,
+        cx: &mut App,
+    ) -> AnyElement {
+        let Some((textarea, target)) = &self.editor else {
+            return div().into_any_element();
+        };
+        let review = self.review.clone();
+        let cancel_review = self.review.clone();
+        let title = match target {
+            EditorTarget::New {
+                start_line: Some(start),
+                line,
+                ..
+            } => {
+                format!("Comment on lines {start}–{line}")
+            }
+            EditorTarget::New { line, .. } => format!("Comment on line {line}"),
+            EditorTarget::Reply { .. } => "Reply".to_string(),
+            EditorTarget::EditDraft { .. } => "Edit pending comment".to_string(),
+        };
+        let save_hint = kbd("cmd-enter");
+        v_flex()
+            .w_full()
+            .when(thread.is_some(), |this| {
+                this.border_t_1().border_color(cx.theme().border)
+            })
+            .key_context("OgreComment")
+            .on_action({
+                let cancel_review = cancel_review.clone();
+                move |_: &InputEscape, window, cx| {
+                    let _ = cancel_review.update(cx, |this, cx| this.cancel_comment(window, cx));
+                }
+            })
+            .child(
+                h_flex()
+                    .px_3()
+                    .pt_2()
+                    .gap_2()
+                    .text_xs()
+                    .text_color(cx.theme().muted_foreground)
+                    .child(title),
+            )
+            .child(div().px_3().py_2().child(Textarea::new(textarea).small()))
+            .child(
+                h_flex()
+                    .px_3()
+                    .pb_2()
+                    .gap_2()
+                    .child(
+                        Button::new("save-comment")
+                            .primary()
+                            .xsmall()
+                            .label(match target {
+                                EditorTarget::EditDraft { .. } => "Save",
+                                _ => "Add to review",
+                            })
+                            .child(save_hint)
+                            .on_click(move |_, window, cx| {
+                                let _ = review.update(cx, |this, cx| this.save_comment(window, cx));
+                            }),
+                    )
+                    .child(
+                        Button::new("cancel-comment")
+                            .ghost()
+                            .xsmall()
+                            .label("Cancel")
+                            .child(kbd("escape"))
+                            .on_click(move |_, window, cx| {
+                                let _ = cancel_review
+                                    .update(cx, |this, cx| this.cancel_comment(window, cx));
+                            }),
+                    )
+                    .child(div().flex_1())
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(cx.theme().muted_foreground)
+                            .child("Pending until you submit the review"),
+                    ),
+            )
+            .into_any_element()
+    }
+}
+
+impl Review {
+    pub fn save_comment(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(editor) = self.editor.take() else {
+            return;
+        };
+        let body = editor.textarea.read(cx).value().to_string();
+        if body.trim().is_empty() {
+            self.editor = Some(editor);
+            cx.emit(ReviewEvent::Notify("Write something first".into()));
+            return;
+        }
+        let mut drafts = (*self.drafts).clone();
+        let result = match editor.target {
+            EditorTarget::New {
+                path,
+                side,
+                start_line,
+                line,
+            } => {
+                let mut draft = DraftComment {
+                    id: 0,
+                    path,
+                    side,
+                    start_line,
+                    line,
+                    body,
+                    reply_to: None,
+                    created_at: Timestamp::now(),
+                };
+                self.store.insert_draft(&self.reference, &draft).map(|id| {
+                    draft.id = id;
+                    drafts.push(draft);
+                })
+            }
+            EditorTarget::Reply {
+                thread_node_id,
+                path,
+                side,
+                line,
+            } => {
+                let mut draft = DraftComment {
+                    id: 0,
+                    path,
+                    side,
+                    start_line: None,
+                    line: line.unwrap_or(1),
+                    body,
+                    reply_to: Some(thread_node_id),
+                    created_at: Timestamp::now(),
+                };
+                self.store.insert_draft(&self.reference, &draft).map(|id| {
+                    draft.id = id;
+                    drafts.push(draft);
+                })
+            }
+            EditorTarget::EditDraft { draft_id } => {
+                self.store.update_draft_body(draft_id, &body).map(|()| {
+                    if let Some(draft) = drafts.iter_mut().find(|d| d.id == draft_id) {
+                        draft.body = body;
+                    }
+                })
+            }
+        };
+        match result {
+            Ok(()) => self.drafts = Arc::new(drafts),
+            Err(error) => cx.emit(ReviewEvent::Notify(format!(
+                "Couldn't save comment: {error}"
+            ))),
+        }
+        self.focus_diff(window, cx);
+        cx.notify();
+    }
+
+    pub fn delete_draft(&mut self, draft_id: i64, window: &mut Window, cx: &mut Context<Self>) {
+        if let Err(error) = self.store.delete_draft(draft_id) {
+            cx.emit(ReviewEvent::Notify(format!(
+                "Couldn't delete comment: {error}"
+            )));
+            return;
+        }
+        let drafts: Vec<DraftComment> = self
+            .drafts
+            .iter()
+            .filter(|d| d.id != draft_id)
+            .cloned()
+            .collect();
+        self.drafts = Arc::new(drafts);
+        if matches!(&self.editor, Some(editor) if matches!(editor.target, EditorTarget::EditDraft { draft_id: id } if id == draft_id))
+        {
+            self.editor = None;
+        }
+        self.focus_diff(window, cx);
+        cx.notify();
+    }
+
+    pub fn set_thread_resolved(&mut self, node_id: String, resolved: bool, cx: &mut Context<Self>) {
+        let mut busy = (*self.busy_threads).clone();
+        busy.insert(node_id.clone());
+        self.busy_threads = Arc::new(busy);
+        cx.notify();
+        let client = self.client.clone();
+        cx.spawn(async move |this, cx| {
+            let result = {
+                let node_id = node_id.clone();
+                cx.background_spawn(async move { client.set_thread_resolved(&node_id, resolved) })
+                    .await
+            };
+            let _ = this.update(cx, |this, cx| {
+                let mut busy = (*this.busy_threads).clone();
+                busy.remove(&node_id);
+                this.busy_threads = Arc::new(busy);
+                match result {
+                    Ok(()) => {
+                        let mut threads = (*this.threads).clone();
+                        if let Some(thread) = threads.iter_mut().find(|t| t.node_id == node_id) {
+                            thread.resolved = resolved;
+                        }
+                        this.threads = Arc::new(threads);
+                    }
+                    Err(error) => cx.emit(ReviewEvent::Notify(format!(
+                        "Couldn't update thread: {error}"
+                    ))),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+}
+
+fn render_excerpt(hunk: &str, original_line: Option<u64>, cx: &App) -> AnyElement {
+    let lines: Vec<&str> = hunk
+        .lines()
+        .filter(|line| !line.starts_with("@@"))
+        .collect();
+    let shown = &lines[lines.len().saturating_sub(5)..];
+    let muted = cx.theme().muted_foreground;
+    v_flex()
+        .w_full()
+        .border_b_1()
+        .border_color(cx.theme().border)
+        .child(
+            h_flex()
+                .px_3()
+                .pt_1p5()
+                .gap_1()
+                .text_xs()
+                .text_color(muted)
+                .child("Code at the time of the comment")
+                .when_some(original_line, |this, line| {
+                    this.child(format!("· line {line}"))
+                }),
+        )
+        .child(
+            v_flex()
+                .px_3()
+                .py_1p5()
+                .font_family(cx.theme().mono_font_family.clone())
+                .text_xs()
+                .children(shown.iter().map(|line| {
+                    let (marker, rest) = line.split_at(line.len().min(1));
+                    let (color, bg) = match marker {
+                        "+" => (cx.theme().success, Some(cx.theme().success.opacity(0.1))),
+                        "-" => (cx.theme().danger, Some(cx.theme().danger.opacity(0.1))),
+                        _ => (muted, None),
+                    };
+                    h_flex()
+                        .w_full()
+                        .px_1()
+                        .when_some(bg, |this, bg| this.bg(bg))
+                        .child(
+                            div()
+                                .w_3()
+                                .flex_none()
+                                .text_color(color)
+                                .child(marker.to_string()),
+                        )
+                        .child(
+                            div()
+                                .min_w_0()
+                                .truncate()
+                                .text_color(cx.theme().foreground.opacity(0.8))
+                                .child(rest.to_string()),
+                        )
+                })),
+        )
+        .into_any_element()
+}
+
+pub fn avatar(login: &str, url: Option<&str>, cx: &App) -> AnyElement {
+    let (initial, color) = avatar_style(login, cx);
+    match url {
+        Some(url) => {
+            let fallback = {
+                let initial = initial.clone();
+                move || initials_avatar(initial.clone(), color)
+            };
+            gpui_kit::img(SharedString::from(url.to_string()))
+                .flex_none()
+                .size_5()
+                .mt_0p5()
+                .rounded_full()
+                .object_fit(gpui_kit::ObjectFit::Cover)
+                .with_fallback(fallback.clone())
+                .with_loading(fallback)
+                .into_any_element()
+        }
+        None => initials_avatar(initial, color),
+    }
+}
+
+fn avatar_style(login: &str, cx: &App) -> (String, gpui_kit::Hsla) {
+    let palette = [
+        cx.theme().info,
+        cx.theme().success,
+        cx.theme().warning,
+        cx.theme().danger,
+        cx.theme().primary,
+        cx.theme().muted_foreground,
+    ];
+    let hash = login
+        .bytes()
+        .fold(0u32, |acc, b| acc.wrapping_mul(31).wrapping_add(b as u32));
+    let color = palette[(hash % palette.len() as u32) as usize];
+    let initial = login
+        .chars()
+        .next()
+        .map(|c| c.to_ascii_uppercase().to_string())
+        .unwrap_or_default();
+    (initial, color)
+}
+
+fn initials_avatar(initial: String, color: gpui_kit::Hsla) -> AnyElement {
+    div()
+        .flex_none()
+        .size_5()
+        .mt_0p5()
+        .rounded_full()
+        .bg(color.opacity(0.22))
+        .text_color(color)
+        .text_xs()
+        .font_semibold()
+        .flex()
+        .items_center()
+        .justify_center()
+        .child(initial)
+        .into_any_element()
+}
+
+pub fn kbd(stroke: &'static str) -> Kbd {
+    Kbd::new(gpui_kit::Keystroke::parse(stroke).expect("valid keystroke"))
+}
