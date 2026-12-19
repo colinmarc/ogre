@@ -25,6 +25,16 @@ pub fn settings_path() -> PathBuf {
         .join("settings.json")
 }
 
+/// How Zed's settings choose and configure language servers; nothing when
+/// there are no settings to read.
+pub fn lsp_settings() -> crate::languages::ZedLsp {
+    std::fs::read_to_string(settings_path())
+        .ok()
+        .and_then(|text| json5::from_str::<Value>(&text).ok())
+        .map(|settings| crate::languages::ZedLsp::parse(&settings))
+        .unwrap_or_default()
+}
+
 pub fn settings() -> Option<ZedSettings> {
     let text = std::fs::read_to_string(settings_path()).ok()?;
     let value: Value = match json5::from_str(&text) {

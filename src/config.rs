@@ -53,14 +53,22 @@ impl Default for ThemeConfig {
 #[serde(default)]
 pub struct LspConfig {
     pub auto_start: bool,
+    /// Whether to use the servers Zed has installed and set up.
+    pub zed: bool,
     pub rust_analyzer: Option<PathBuf>,
+    /// The servers to try for a language, by the language's name.
+    pub languages: BTreeMap<String, Vec<String>>,
+    pub servers: BTreeMap<String, crate::languages::ServerConfig>,
 }
 
 impl Default for LspConfig {
     fn default() -> Self {
         Self {
             auto_start: true,
+            zed: true,
             rust_analyzer: None,
+            languages: BTreeMap::new(),
+            servers: BTreeMap::new(),
         }
     }
 }
@@ -128,7 +136,16 @@ appearance = "system"
 
 [lsp]
 auto_start = true
+# Use the language servers Zed has installed, and its `lsp` settings.
+zed = true
 # rust_analyzer = "/path/to/rust-analyzer"
+
+# [lsp.languages]
+# Python = ["ty"]
+
+# [lsp.servers.ty]
+# command = ["/path/to/ty", "server"]
+# initialization_options = { }
 
 [keys]
 # "cmd-k" = "command_palette"

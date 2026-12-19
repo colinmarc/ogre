@@ -117,9 +117,14 @@ fn commands(has_review: bool) -> Vec<Entry> {
                 &["lsp", "docs", "type"],
             ),
             command(
-                "Start language server",
+                "Restart language servers",
                 StartLanguageServer,
-                &["lsp", "rust-analyzer"],
+                &["lsp", "start", "rust-analyzer", "gopls"],
+            ),
+            command(
+                "Show language server log",
+                ShowLanguageServerLog,
+                &["lsp", "stderr", "errors"],
             ),
             command("Close peek", ClosePeek, &["definition", "references"]),
             command("Back", Back, &["previous location", "history"]),

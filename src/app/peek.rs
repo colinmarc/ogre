@@ -187,7 +187,7 @@ impl Review {
                             .change_indicator(DiffChangeIndicator::Bars)
                             .header_visible(multi_file)
                             .decorations(peek_decorations)
-                            .span_highlights(self.lsp.span_highlights())
+                            .span_highlights(self.lsp.span_highlights(cx))
                             .when_some(self.lsp.text_cursor(), |this, cursor| {
                                 this.text_cursor(cursor)
                             })

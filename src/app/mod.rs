@@ -3,6 +3,7 @@ mod conversation;
 mod dock;
 mod files;
 mod header;
+mod hover_card;
 mod http;
 mod inbox_view;
 mod loading;
@@ -13,6 +14,7 @@ mod peek;
 mod review;
 mod revisions;
 mod search;
+mod servers;
 mod submit;
 mod syntax;
 mod theming;
@@ -96,6 +98,7 @@ ogre_actions! {
     OpenInBrowser => "open_in_browser",
     CopyPullUrl => "copy_pull_url",
     StartLanguageServer => "start_language_server",
+    ShowLanguageServerLog => "show_language_server_log",
     GoToDefinition => "go_to_definition",
     FindReferences => "find_references",
     ShowHover => "show_hover",

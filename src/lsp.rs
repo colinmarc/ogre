@@ -1,5 +1,6 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::io::{BufRead as _, BufReader, Read as _, Write as _};
+use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, Command, Stdio};
 use std::sync::atomic::{AtomicI64, Ordering};
@@ -15,6 +16,8 @@ use lsp_types::{
 };
 use serde_json::{Value, json};
 
+use crate::languages::{self, Launch};
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ServerStatus {
     Starting,
@@ -23,8 +26,27 @@ pub enum ServerStatus {
     Failed(String),
 }
 
+/// One reported piece of work in progress: its token, title and latest
+/// detail.
+type Progress = (String, String, String);
+
+/// How many lines of a server's stderr are kept.
+const LOG_LINES: usize = 500;
+
 pub struct LanguageServer {
+    name: String,
+    /// The checkout: paths given to and by the server's methods are relative
+    /// to it.
+    base: PathBuf,
+    /// The project inside the checkout the server was started for.
     root: PathBuf,
+    options: Value,
+    settings: Value,
+    /// rust-analyzer says when it is ready itself, and has requests of its
+    /// own.
+    rust_analyzer: bool,
+    progress: Mutex<Vec<Progress>>,
+    log: Arc<Mutex<VecDeque<String>>>,
     stdin: Mutex<ChildStdin>,
     child: Mutex<Child>,
     next_id: AtomicI64,
@@ -35,52 +57,58 @@ pub struct LanguageServer {
 }
 
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(60);
+/// Hovers are thrown away once the pointer moves on, so they don't wait long.
+const HOVER_TIMEOUT: Duration = Duration::from_secs(10);
 
-pub fn find_rust_analyzer() -> Option<PathBuf> {
-    if let Ok(path) = std::env::var("OGRE_RUST_ANALYZER")
-        && !path.is_empty()
-    {
-        return Some(PathBuf::from(path));
-    }
-    let output = Command::new("rustup")
-        .args(["which", "rust-analyzer"])
-        .output()
-        .ok()?;
-    if output.status.success() {
-        let path = String::from_utf8_lossy(&output.stdout).trim().to_string();
-        if !path.is_empty() {
-            return Some(PathBuf::from(path));
-        }
-    }
-    which("rust-analyzer")
+const LOADING_RETRIES: usize = 12;
+const LOADING_PAUSE: Duration = Duration::from_millis(400);
+
+/// Whether a hover is tsserver's stand-in for one it can't give yet.
+fn still_loading(markdown: &str) -> bool {
+    markdown.contains("(loading...)")
 }
 
-fn which(binary: &str) -> Option<PathBuf> {
-    let path = std::env::var_os("PATH")?;
-    std::env::split_paths(&path)
-        .map(|dir| dir.join(binary))
-        .find(|candidate| candidate.is_file())
-}
-
-pub fn is_rust_workspace(root: &Path) -> bool {
-    root.join("Cargo.toml").exists()
+/// What a server says about the symbol at a position.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct HoverInfo {
+    pub markdown: String,
+    /// The bytes of the queried line the hover is about, when the server
+    /// says and they are all on that line.
+    pub span: Option<Range<usize>>,
 }
 
 impl LanguageServer {
-    pub fn start(binary: &Path, root: &Path, target_dir: &Path) -> Result<Arc<Self>> {
+    /// Starts the server for the project at `root`, a directory of the
+    /// checkout at `base`. Builds a server makes go under `target_dir`.
+    pub fn start(
+        launch: &Launch,
+        base: &Path,
+        root: &Path,
+        target_dir: &Path,
+    ) -> Result<Arc<Self>> {
         std::fs::create_dir_all(target_dir)?;
-        let mut child = Command::new(binary)
+        let mut child = Command::new(&launch.program)
+            .args(&launch.args)
             .current_dir(root)
             .env("CARGO_TARGET_DIR", target_dir)
+            .envs(launch.env.iter().map(|(key, value)| (key, value)))
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
-            .stderr(Stdio::null())
+            .stderr(Stdio::piped())
             .spawn()
-            .with_context(|| format!("starting {}", binary.display()))?;
+            .with_context(|| format!("starting {}", launch.program.display()))?;
         let stdin = child.stdin.take().ok_or_else(|| anyhow!("no stdin"))?;
         let stdout = child.stdout.take().ok_or_else(|| anyhow!("no stdout"))?;
+        let stderr = child.stderr.take().ok_or_else(|| anyhow!("no stderr"))?;
         let server = Arc::new(Self {
+            name: launch.name.clone(),
+            base: base.to_path_buf(),
             root: root.to_path_buf(),
+            options: launch.options.clone(),
+            settings: launch.settings.clone(),
+            rust_analyzer: launch.name == languages::RUST_ANALYZER,
+            progress: Mutex::default(),
+            log: Arc::default(),
             stdin: Mutex::new(stdin),
             child: Mutex::new(child),
             next_id: AtomicI64::new(1),
@@ -89,6 +117,21 @@ impl LanguageServer {
             opened: Mutex::default(),
             utf16_positions: Mutex::new(false),
         });
+        let log = server.log.clone();
+        std::thread::Builder::new()
+            .name("lsp-stderr".into())
+            .spawn(move || {
+                for line in BufReader::new(stderr).lines() {
+                    let Ok(line) = line else {
+                        break;
+                    };
+                    let mut log = log.lock().unwrap();
+                    if log.len() == LOG_LINES {
+                        log.pop_front();
+                    }
+                    log.push_back(line);
+                }
+            })?;
         let reader_server = Arc::downgrade(&server);
         std::thread::Builder::new()
             .name("lsp-reader".into())
@@ -112,7 +155,39 @@ impl LanguageServer {
                 }
             })?;
         server.initialize()?;
+        if !server.rust_analyzer {
+            let working = server.working_on();
+            let mut status = server.status.lock().unwrap();
+            if *status == ServerStatus::Starting {
+                *status = working.map_or(ServerStatus::Ready, ServerStatus::Indexing);
+            }
+        }
         Ok(server)
+    }
+
+    pub fn name(&self) -> &str {
+        &self.name
+    }
+
+    /// The last of what the server wrote to stderr.
+    pub fn log(&self) -> String {
+        let log = self.log.lock().unwrap();
+        log.iter().fold(String::new(), |mut text, line| {
+            text.push_str(line);
+            text.push('\n');
+            text
+        })
+    }
+
+    /// What the server last said it is busy with.
+    fn working_on(&self) -> Option<String> {
+        let progress = self.progress.lock().unwrap();
+        let (_, title, detail) = progress.last()?;
+        Some(if detail.is_empty() {
+            title.clone()
+        } else {
+            format!("{title}: {detail}")
+        })
     }
 
     pub fn status(&self) -> ServerStatus {
@@ -159,13 +234,7 @@ impl LanguageServer {
                 uri: root_uri,
                 name: "workspace".into(),
             }]),
-            initialization_options: Some(json!({
-                "checkOnSave": false,
-                "cachePriming": { "enable": true },
-                "cargo": { "buildScripts": { "enable": true } },
-                "procMacro": { "enable": true },
-                "files": { "watcher": "server" },
-            })),
+            initialization_options: (!self.options.is_null()).then(|| self.options.clone()),
             ..Default::default()
         };
         let result = self.request("initialize", serde_json::to_value(params)?)?;
@@ -201,10 +270,17 @@ impl LanguageServer {
         let params = message.get("params").cloned().unwrap_or(Value::Null);
         if let Some(id) = message.get("id").cloned() {
             let result = match method.as_str() {
-                "workspace/configuration" => {
-                    let count = params["items"].as_array().map_or(0, Vec::len);
-                    Value::Array(vec![Value::Null; count])
-                }
+                "workspace/configuration" => Value::Array(
+                    params["items"]
+                        .as_array()
+                        .into_iter()
+                        .flatten()
+                        .map(|item| {
+                            let path = item["section"].as_str().unwrap_or_default();
+                            languages::section(&self.settings, path).clone()
+                        })
+                        .collect(),
+                ),
                 "window/workDoneProgress/create"
                 | "client/registerCapability"
                 | "client/unregisterCapability" => Value::Null,
@@ -215,7 +291,7 @@ impl LanguageServer {
             return;
         }
         match method.as_str() {
-            "experimental/serverStatus" => {
+            "experimental/serverStatus" if self.rust_analyzer => {
                 let quiescent = params["quiescent"].as_bool().unwrap_or(false);
                 let health = params["health"].as_str().unwrap_or("ok");
                 let message = params["message"].as_str().unwrap_or("").to_string();
@@ -237,21 +313,37 @@ impl LanguageServer {
                 };
             }
             "$/progress" => {
+                let token = params["token"].to_string();
                 let value = &params["value"];
-                let kind = value["kind"].as_str().unwrap_or("");
-                let mut status = self.status.lock().unwrap();
-                if *status == ServerStatus::Ready {
-                    return;
+                let text = |key: &str| value[key].as_str().unwrap_or_default().to_string();
+                {
+                    let mut progress = self.progress.lock().unwrap();
+                    match value["kind"].as_str().unwrap_or_default() {
+                        "begin" => {
+                            progress.retain(|(t, _, _)| *t != token);
+                            let title = match text("title") {
+                                title if title.is_empty() => "working".to_string(),
+                                title => title,
+                            };
+                            progress.push((token, title, text("message")));
+                        }
+                        "report" => {
+                            if let Some(entry) = progress.iter_mut().find(|(t, _, _)| *t == token) {
+                                entry.2 = text("message");
+                            }
+                        }
+                        "end" => progress.retain(|(t, _, _)| *t != token),
+                        _ => {}
+                    }
                 }
-                if kind == "begin" || kind == "report" {
-                    let title = value["title"].as_str().unwrap_or("indexing");
-                    let detail = value["message"].as_str().unwrap_or("");
-                    let text = if detail.is_empty() {
-                        title.to_string()
-                    } else {
-                        format!("{title}: {detail}")
-                    };
-                    *status = ServerStatus::Indexing(text);
+                let working = self.working_on();
+                let mut status = self.status.lock().unwrap();
+                match (&*status, working) {
+                    (ServerStatus::Starting | ServerStatus::Failed(_), _) => {}
+                    // rust-analyzer says itself when it is done.
+                    (ServerStatus::Ready, _) | (_, None) if self.rust_analyzer => {}
+                    (_, Some(working)) => *status = ServerStatus::Indexing(working),
+                    (_, None) => *status = ServerStatus::Ready,
                 }
             }
             _ => {}
@@ -272,21 +364,28 @@ impl LanguageServer {
     }
 
     pub fn request(&self, method: &str, params: Value) -> Result<Value> {
+        self.request_within(method, params, REQUEST_TIMEOUT)
+    }
+
+    /// A request abandoned after `timeout`: the server is told to cancel it
+    /// and a late reply is dropped.
+    fn request_within(&self, method: &str, params: Value, timeout: Duration) -> Result<Value> {
         let id = self.next_id.fetch_add(1, Ordering::SeqCst);
         let (sender, receiver) = mpsc::channel();
         self.pending.lock().unwrap().insert(id, sender);
         self.send(json!({ "jsonrpc": "2.0", "id": id, "method": method, "params": params }))?;
-        match receiver.recv_timeout(REQUEST_TIMEOUT) {
+        match receiver.recv_timeout(timeout) {
             Ok(result) => result,
             Err(_) => {
                 self.pending.lock().unwrap().remove(&id);
+                let _ = self.notify("$/cancelRequest", json!({ "id": id }));
                 bail!("{method} timed out")
             }
         }
     }
 
     pub fn open(&self, relative: &Path) -> Result<Uri> {
-        let absolute = self.root.join(relative);
+        let absolute = self.base.join(relative);
         let uri = path_to_uri(&absolute)?;
         if self.opened.lock().unwrap().insert(absolute.clone()) {
             let text = std::fs::read_to_string(&absolute)
@@ -296,7 +395,7 @@ impl LanguageServer {
                 json!({
                     "textDocument": {
                         "uri": uri,
-                        "languageId": language_id(relative),
+                        "languageId": languages::language_id(relative),
                         "version": 1,
                         "text": text,
                     }
@@ -324,20 +423,52 @@ impl LanguageServer {
         line: u32,
         byte_column: usize,
         line_text: &str,
-    ) -> Result<Option<String>> {
+    ) -> Result<Option<HoverInfo>> {
+        // A TypeScript server answers before it has loaded the project, with
+        // a placeholder: worth asking again shortly, not worth showing.
+        for _ in 0..LOADING_RETRIES {
+            match self.hover_once(relative, line, byte_column, line_text)? {
+                Some(info) if still_loading(&info.markdown) => std::thread::sleep(LOADING_PAUSE),
+                answer => return Ok(answer),
+            }
+        }
+        Ok(None)
+    }
+
+    fn hover_once(
+        &self,
+        relative: &Path,
+        line: u32,
+        byte_column: usize,
+        line_text: &str,
+    ) -> Result<Option<HoverInfo>> {
         let uri = self.open(relative)?;
-        let result = self.request(
+        let result = self.request_within(
             "textDocument/hover",
             json!({
                 "textDocument": { "uri": uri },
                 "position": self.position(relative, line, byte_column, line_text),
             }),
+            HOVER_TIMEOUT,
         )?;
         if result.is_null() {
             return Ok(None);
         }
         let hover: Hover = serde_json::from_value(result)?;
-        Ok(Some(hover_markdown(hover.contents)))
+        let utf16 = *self.utf16_positions.lock().unwrap();
+        let span = hover
+            .range
+            .filter(|range| range.start.line == line && range.end.line == line)
+            .map(|range| {
+                byte_offset(line_text, range.start.character, utf16)
+                    ..byte_offset(line_text, range.end.character, utf16)
+            })
+            .filter(|span| span.start < span.end && span.contains(&byte_column));
+        let markdown = hover_markdown(hover.contents);
+        if markdown.trim().is_empty() {
+            return Ok(None);
+        }
+        Ok(Some(HoverInfo { markdown, span }))
     }
 
     pub fn definition(
@@ -383,28 +514,81 @@ impl LanguageServer {
         byte_column: usize,
         line_text: &str,
     ) -> Result<Vec<Target>> {
-        let uri = self.open(relative)?;
-        let result = self.request(
-            "textDocument/references",
-            json!({
-                "textDocument": { "uri": uri },
-                "position": self.position(relative, line, byte_column, line_text),
-                "context": { "includeDeclaration": true },
-            }),
-        )?;
-        if result.is_null() {
-            return Ok(Vec::new());
-        }
-        let locations: Vec<Location> = serde_json::from_value(result)?;
+        let locations =
+            self.reference_locations(relative, line, byte_column, line_text, REQUEST_TIMEOUT)?;
         Ok(locations
             .into_iter()
             .filter_map(|location| self.target(location))
             .collect())
     }
 
+    /// How many places [`Self::references`] would list, without waiting long
+    /// to find out.
+    pub fn reference_count(
+        &self,
+        relative: &Path,
+        line: u32,
+        byte_column: usize,
+        line_text: &str,
+    ) -> Result<usize> {
+        let locations =
+            self.reference_locations(relative, line, byte_column, line_text, HOVER_TIMEOUT)?;
+        Ok(locations
+            .iter()
+            .filter(|location| uri_to_path(&location.uri).is_some())
+            .count())
+    }
+
+    fn reference_locations(
+        &self,
+        relative: &Path,
+        line: u32,
+        byte_column: usize,
+        line_text: &str,
+        timeout: Duration,
+    ) -> Result<Vec<Location>> {
+        let uri = self.open(relative)?;
+        let result = self.request_within(
+            "textDocument/references",
+            json!({
+                "textDocument": { "uri": uri },
+                "position": self.position(relative, line, byte_column, line_text),
+                "context": { "includeDeclaration": true },
+            }),
+            timeout,
+        )?;
+        if result.is_null() {
+            return Ok(Vec::new());
+        }
+        Ok(serde_json::from_value(result)?)
+    }
+
+    /// The web page documenting the symbol, from the servers that can say.
+    pub fn external_docs(
+        &self,
+        relative: &Path,
+        line: u32,
+        byte_column: usize,
+        line_text: &str,
+    ) -> Result<Option<String>> {
+        if !self.rust_analyzer {
+            return Ok(None);
+        }
+        let uri = self.open(relative)?;
+        let result = self.request_within(
+            "experimental/externalDocs",
+            json!({
+                "textDocument": { "uri": uri },
+                "position": self.position(relative, line, byte_column, line_text),
+            }),
+            HOVER_TIMEOUT,
+        )?;
+        Ok(docs_url(&result))
+    }
+
     fn target(&self, location: Location) -> Option<Target> {
         let path = uri_to_path(&location.uri)?;
-        let (relative, external) = match path.strip_prefix(&self.root) {
+        let (relative, external) = match path.strip_prefix(&self.base) {
             Ok(relative) => (relative.to_path_buf(), false),
             Err(_) => (path.clone(), true),
         };
@@ -440,40 +624,61 @@ pub struct Target {
 
 impl Target {
     pub fn display_path(&self) -> String {
-        if self.external {
-            let text = self.absolute.to_string_lossy();
-            match text.find("/registry/src/") {
-                Some(ix) => {
-                    let rest = &text[ix + "/registry/src/".len()..];
-                    match rest.split_once('/') {
-                        Some((_, inner)) => inner.to_string(),
-                        None => rest.to_string(),
-                    }
-                }
-                None => match text.find("/toolchains/") {
-                    Some(ix) => {
-                        let rest = &text[ix + "/toolchains/".len()..];
-                        match rest.split_once("/lib/rustlib/src/rust/") {
-                            Some((_, inner)) => inner.to_string(),
-                            None => rest.to_string(),
-                        }
-                    }
-                    None => text.into_owned(),
-                },
-            }
-        } else {
-            self.relative.to_string_lossy().into_owned()
+        if !self.external {
+            return self.relative.to_string_lossy().into_owned();
         }
+        shorten_external(&self.absolute.to_string_lossy()).to_string()
     }
 }
 
-fn language_id(path: &Path) -> &'static str {
-    match path.extension().and_then(|e| e.to_str()) {
-        Some("rs") => "rust",
-        Some("toml") => "toml",
-        Some("md") => "markdown",
-        _ => "plaintext",
+/// A path outside the checkout, without the part that says where on this
+/// machine dependencies are kept.
+fn shorten_external(path: &str) -> &str {
+    let after = |marker: &str| path.rfind(marker).map(|ix| &path[ix + marker.len()..]);
+    if let Some(rest) = after("/registry/src/") {
+        // The registry's own directory comes before the crate's.
+        return rest.split_once('/').map_or(rest, |(_, inner)| inner);
     }
+    if let Some(rest) = after("/lib/rustlib/src/rust/") {
+        return rest;
+    }
+    [
+        "/pkg/mod/",
+        "/node_modules/",
+        "/site-packages/",
+        "/toolchains/",
+    ]
+    .iter()
+    .find_map(|marker| after(marker))
+    .unwrap_or(path)
+}
+
+/// The page in an `externalDocs` reply: the address itself, or an object
+/// with the web and local ones.
+fn docs_url(reply: &Value) -> Option<String> {
+    let url = reply.as_str().or_else(|| reply["web"].as_str())?;
+    (url.starts_with("https://") || url.starts_with("http://")).then(|| url.to_string())
+}
+
+/// The byte offset in `line` of a position's `character`, counted in UTF-16
+/// units or in bytes, clamped to the line.
+fn byte_offset(line: &str, character: u32, utf16: bool) -> usize {
+    let character = character as usize;
+    if !utf16 {
+        let mut offset = character.min(line.len());
+        while !line.is_char_boundary(offset) {
+            offset -= 1;
+        }
+        return offset;
+    }
+    let mut units = 0;
+    for (offset, c) in line.char_indices() {
+        if units >= character {
+            return offset;
+        }
+        units += c.len_utf16();
+    }
+    line.len()
 }
 
 fn hover_markdown(contents: HoverContents) -> String {
@@ -621,11 +826,62 @@ mod tests {
     }
 
     #[test]
-    fn language_ids_follow_the_extension() {
-        assert_eq!(language_id(Path::new("src/lib.rs")), "rust");
-        assert_eq!(language_id(Path::new("Cargo.toml")), "toml");
-        assert_eq!(language_id(Path::new("README.md")), "markdown");
-        assert_eq!(language_id(Path::new("Makefile")), "plaintext");
+    fn positions_convert_to_byte_offsets() {
+        let line = "let naïve = 𝒳;";
+        assert_eq!(byte_offset(line, 4, true), 4);
+        assert_eq!(byte_offset(line, 7, true), 8);
+        assert_eq!(byte_offset(line, 14, true), 17);
+        assert_eq!(byte_offset(line, 99, true), line.len());
+        assert_eq!(byte_offset(line, 8, false), 8);
+        assert_eq!(byte_offset(line, 7, false), 6);
+        assert_eq!(byte_offset(line, 99, false), line.len());
+    }
+
+    #[test]
+    fn dependency_paths_are_shortened() {
+        for (path, shown) in [
+            (
+                "/home/me/go/pkg/mod/golang.org/x/text@v0.3.0/a.go",
+                "golang.org/x/text@v0.3.0/a.go",
+            ),
+            (
+                "/repo/node_modules/a/node_modules/b/index.d.ts",
+                "b/index.d.ts",
+            ),
+            (
+                "/venv/lib/python3.12/site-packages/requests/api.py",
+                "requests/api.py",
+            ),
+            ("/usr/include/stdio.h", "/usr/include/stdio.h"),
+        ] {
+            assert_eq!(shorten_external(path), shown);
+        }
+    }
+
+    #[test]
+    fn placeholder_hovers_are_recognized() {
+        assert!(still_loading(
+            "```typescript\n(loading...) import NotFoundHandler\n```"
+        ));
+        assert!(!still_loading(
+            "```typescript\ntype NotFoundHandler = () => Response\n```"
+        ));
+    }
+
+    #[test]
+    fn docs_replies_give_a_web_address() {
+        let url = "https://docs.rs/log/latest/log/struct.Record.html";
+        assert_eq!(docs_url(&json!(url)).as_deref(), Some(url));
+        assert_eq!(
+            docs_url(&json!({ "web": url, "local": "file:///target/doc/x.html" })).as_deref(),
+            Some(url)
+        );
+        assert_eq!(
+            docs_url(&json!({ "local": "file:///target/doc/x.html" })),
+            None
+        );
+        assert_eq!(docs_url(&json!("file:///etc/passwd")), None);
+        assert_eq!(docs_url(&Value::Null), None);
     }
 
     #[test]

@@ -6,6 +6,7 @@ mod diffgen;
 mod format;
 mod github;
 mod inbox;
+mod languages;
 mod lsp;
 mod model;
 mod session;

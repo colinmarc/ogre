@@ -410,7 +410,8 @@ impl Review {
             let patch = crate::diffgen::patch_from_github(&loaded.files);
             self.install_patch(&patch, cx);
             self.fetch_sources(cx);
-            self.lsp.head_changed(&loaded, cx);
+            self.lsp.reset();
+            self.servers_changed(&loaded, cx);
         }
         if let Some(loaded) = &self.loaded
             && self.selected_file.is_none()
@@ -1137,7 +1138,7 @@ impl Review {
         let overrides = Arc::new(self.language_overrides.clone());
         let previewing = Arc::new(previews.keys().cloned().collect::<HashSet<_>>());
         let decorations = self.rebased_decorations(cx);
-        let mut span_highlights = self.lsp.span_highlights();
+        let mut span_highlights = self.lsp.span_highlights(cx);
         span_highlights.extend(self.search_highlights(cx));
         let text_cursor = self.lsp.text_cursor();
         Diff::new(&self.diff)
@@ -1250,7 +1251,7 @@ impl Render for Review {
         let banner = self.render_revision_banner(cx);
         let search = self.render_search_bar(cx);
         let diff = self.render_diff(cx);
-        let hover = self.lsp.render_hover(cx);
+        let hover = self.render_hover(window, cx);
         v_flex()
             .size_full()
             .min_w_0()

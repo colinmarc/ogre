@@ -701,6 +701,7 @@ impl Render for Workspace {
             FindReferences => |r, window, cx| r.find_references(window, cx),
             ShowHover => |r, window, cx| r.show_hover(window, cx),
             StartLanguageServer => |r, _, cx| r.start_language_server(cx),
+            ShowLanguageServerLog => |r, _, cx| r.show_language_server_log(cx),
             ClosePeek => |r, window, cx| r.close_peek(window, cx),
             Back => |r, window, cx| r.back(window, cx),
             FocusDiff => |r, window, cx| r.focus_diff(window, cx),
