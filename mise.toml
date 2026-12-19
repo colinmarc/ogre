@@ -1,4 +1,5 @@
 [tools]
+just = "1.59"
 rust = "1.100"
 sccache = "0.21"
 
