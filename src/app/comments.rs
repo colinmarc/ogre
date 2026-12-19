@@ -21,7 +21,8 @@ use jiff::Timestamp;
 
 use super::review::{Review, ReviewEvent, diff_side};
 use crate::format::{absolute, relative};
-use crate::model::{DraftComment, Side, Thread};
+use crate::model::{CommitRange, DraftComment, Side, Thread};
+use crate::session::Shown;
 
 #[derive(Clone, Debug)]
 pub enum EditorTarget {
@@ -30,6 +31,8 @@ pub enum EditorTarget {
         side: Side,
         start_line: Option<u64>,
         line: u64,
+        /// The diff on screen, when not the whole pull request's.
+        on: Option<CommitRange>,
     },
     Reply {
         thread_node_id: String,
@@ -52,19 +55,27 @@ pub enum Edit {
 impl EditorTarget {
     /// The change to make when the editor is saved with `body` in it.
     pub fn save(self, body: String) -> Edit {
-        let (path, side, start_line, line, reply_to) = match self {
+        let (path, side, start_line, line, reply_to, on) = match self {
             EditorTarget::New {
                 path,
                 side,
                 start_line,
                 line,
-            } => (path, side, start_line, line, None),
+                on,
+            } => (path, side, start_line, line, None, on),
             EditorTarget::Reply {
                 thread_node_id,
                 path,
                 side,
                 line,
-            } => (path, side, None, line.unwrap_or(1), Some(thread_node_id)),
+            } => (
+                path,
+                side,
+                None,
+                line.unwrap_or(1),
+                Some(thread_node_id),
+                None,
+            ),
             EditorTarget::EditDraft { draft_id } => return Edit::Rewrite { draft_id, body },
         };
         Edit::Insert(DraftComment {
@@ -76,6 +87,7 @@ impl EditorTarget {
             body,
             reply_to,
             created_at: Timestamp::now(),
+            on,
         })
     }
 }
@@ -135,14 +147,7 @@ pub struct AnnotationModel {
     since: Option<Timestamp>,
     busy: Arc<HashSet<String>>,
     submitting: bool,
-    anchors: Anchors,
-}
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Anchors {
-    All,
-    HeadOnly,
-    None,
+    shown: Option<Shown>,
 }
 
 const EDITOR_ID: &str = "comment-editor";
@@ -179,34 +184,18 @@ impl AnnotationModel {
                 .and_then(|loaded| loaded.visit.previous_opened_at),
             busy: review.busy_threads.clone(),
             submitting: review.submitting,
-            anchors: if review.shown.is_none() {
-                Anchors::All
-            } else if review.revision_shows_head() {
-                Anchors::HeadOnly
-            } else {
-                Anchors::None
-            },
+            shown: review.shown_commits(),
         })
-    }
-
-    fn anchored(&self, side: Side) -> bool {
-        match self.anchors {
-            Anchors::All => true,
-            Anchors::HeadOnly => side == Side::Right,
-            Anchors::None => false,
-        }
     }
 
     pub fn annotations(&self) -> Vec<DiffAnnotation> {
         let mut annotations = Vec::new();
+        let Some(shown) = &self.shown else {
+            return annotations;
+        };
         for thread in self.threads.iter() {
-            if !self.anchored(thread.side)
-                || (self.anchors == Anchors::HeadOnly && thread.line.is_none())
-            {
-                continue;
-            }
             let id = SharedString::from(thread.node_id.clone());
-            match thread.line {
+            match shown.thread_line(thread) {
                 Some(line) => annotations.push(DiffAnnotation::line(
                     id,
                     DiffLinePosition::new(
@@ -215,11 +204,12 @@ impl AnnotationModel {
                         line as usize,
                     ),
                 )),
+                None if shown.partial => {}
                 None => annotations.push(DiffAnnotation::file(id, thread.path.clone())),
             }
         }
         for draft in self.drafts.iter() {
-            if draft.reply_to.is_some() || !self.anchored(draft.side) {
+            if draft.reply_to.is_some() || !shown.has_draft(draft) {
                 continue;
             }
             annotations.push(DiffAnnotation::line(
@@ -907,10 +897,15 @@ mod tests {
             side: Side::Left,
             start_line: Some(3),
             line: 5,
+            on: Some(CommitRange {
+                from: "a".into(),
+                to: "b".into(),
+            }),
         };
         let Edit::Insert(draft) = target.save("nit".into()) else {
             panic!("expected a new draft");
         };
+        assert_eq!(draft.on.as_ref().map(|on| on.to.as_str()), Some("b"));
         assert_eq!(
             (draft.path.as_str(), draft.side),
             ("src/lib.rs", Side::Left)

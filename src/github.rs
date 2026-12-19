@@ -275,6 +275,7 @@ impl Client {
         verdict: ReviewVerdict,
         body: &str,
         drafts: &[DraftComment],
+        on_commits: &[CommitComment],
     ) -> Result<u64> {
         let (comments, replies) = review_comments(drafts);
         let url = format!(
@@ -285,6 +286,24 @@ impl Client {
             self.post_json(&url, json!({ "commit_id": head_sha, "comments": comments }))?;
         let review_id = pending["id"].as_u64().unwrap_or_default();
         let review_node_id = str_at(&pending, "/node_id").to_string();
+        for comment in on_commits {
+            // The only call that takes a commit for each comment. GitHub
+            // has it down as deprecated, in favour of ones that take none.
+            self.graphql(
+                r#"mutation($review: ID!, $commit: GitObjectID!, $path: String!, $position: Int!, $body: String!) {
+                    addPullRequestReviewComment(input: {pullRequestReviewId: $review, commitOID: $commit, path: $path, position: $position, body: $body}) {
+                        comment { id }
+                    }
+                }"#,
+                json!({
+                    "review": review_node_id,
+                    "commit": comment.commit,
+                    "path": comment.path,
+                    "position": comment.position,
+                    "body": comment.body,
+                }),
+            )?;
+        }
         for reply in replies {
             self.graphql(
                 r#"mutation($review: ID!, $thread: ID!, $body: String!) {
@@ -321,7 +340,7 @@ fn expand(query: &str) -> String {
     query
         .replace(
             "REVIEW_COMMENT_FIELDS",
-            &format!("{COMMENT_FIELDS} diffHunk"),
+            &format!("{COMMENT_FIELDS} diffHunk originalCommit {{ oid }}"),
         )
         .replace("COMMENT_FIELDS", COMMENT_FIELDS)
 }
@@ -356,6 +375,17 @@ fn percent_encode(segment: &str) -> String {
         }
     }
     out
+}
+
+/// A review comment on the pull request as it stood at one of its commits.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CommitComment {
+    pub commit: String,
+    pub path: String,
+    /// The line's position in the file's patch, in the diff from the merge
+    /// base to `commit`.
+    pub position: u64,
+    pub body: String,
 }
 
 pub struct Comparison {
@@ -458,6 +488,7 @@ fn parse_thread(node: &Value) -> Result<Thread> {
         side: parse_side(str_at(node, "/diffSide")),
         resolved: node["isResolved"].as_bool().unwrap_or(false),
         outdated: node["isOutdated"].as_bool().unwrap_or(false),
+        original_commit: optional_str_at(node, "/comments/nodes/0/originalCommit/oid"),
         comments: array_at(node, "/comments/nodes")
             .iter()
             .map(parse_comment)
@@ -918,7 +949,7 @@ mod tests {
                 "id": "T_1", "path": "src/lib.rs", "line": 14, "originalLine": 12, "startLine": 10,
                 "diffSide": "LEFT", "isResolved": true, "isOutdated": false,
                 "comments": { "nodes": [
-                    { "id": "RC_1", "databaseId": 5, "body": "Why?", "createdAt": "2024-05-01T12:00:00Z", "url": "u", "author": { "login": "bob" }, "diffHunk": "@@ -1 +1 @@\n-a\n+b" },
+                    { "id": "RC_1", "databaseId": 5, "body": "Why?", "createdAt": "2024-05-01T12:00:00Z", "url": "u", "author": { "login": "bob" }, "diffHunk": "@@ -1 +1 @@\n-a\n+b", "originalCommit": { "oid": "first-sha" } },
                     { "id": "RC_2", "databaseId": 6, "body": "Because.", "createdAt": "2024-05-01T12:30:00Z", "url": "u", "author": { "login": "alice" }, "diffHunk": "@@ -1 +1 @@\n-a\n+b" },
                 ] },
             }),
@@ -1027,6 +1058,8 @@ mod tests {
             (Some(14), Some(12), Some(10))
         );
         assert_eq!(thread.side, Side::Left);
+        assert_eq!(thread.original_commit.as_deref(), Some("first-sha"));
+        assert_eq!(pull.threads[1].original_commit, None);
         assert!(thread.resolved && !thread.outdated);
         assert_eq!(thread.comments.len(), 2);
         assert!(thread.comments[0].diff_hunk.is_some());
@@ -1087,6 +1120,7 @@ mod tests {
             body: format!("on {line}"),
             reply_to: reply_to.map(str::to_string),
             created_at: Timestamp::UNIX_EPOCH,
+            on: None,
         };
         let drafts = [
             draft(5, None, None),

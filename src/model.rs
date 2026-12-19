@@ -183,6 +183,9 @@ pub struct Thread {
     pub side: Side,
     pub resolved: bool,
     pub outdated: bool,
+    /// The commit the thread was started on, which `original_line` counts in.
+    #[serde(default)]
+    pub original_commit: Option<String>,
     pub comments: Vec<Comment>,
 }
 
@@ -234,6 +237,24 @@ impl ChangedFile {
     }
 }
 
+/// The commits a diff runs between: its left side shows files as of `from`,
+/// its right side as of `to`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CommitRange {
+    pub from: String,
+    pub to: String,
+}
+
+impl CommitRange {
+    /// The commit whose files the lines on `side` are numbered in.
+    pub fn commit(&self, side: Side) -> &str {
+        match side {
+            Side::Left => &self.from,
+            Side::Right => &self.to,
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DraftComment {
     pub id: i64,
@@ -244,6 +265,10 @@ pub struct DraftComment {
     pub body: String,
     pub reply_to: Option<String>,
     pub created_at: Timestamp,
+    /// The diff the comment was written on, when that was a commit or some
+    /// other part of the pull request rather than all of it.
+    #[serde(default)]
+    pub on: Option<CommitRange>,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]

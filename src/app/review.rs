@@ -26,8 +26,10 @@ use super::peek::{Peek, PeekStack};
 use super::revisions::{RevisionCache, ShownRevision};
 use crate::format::{count, plural};
 use crate::github::Client;
-use crate::model::{ChangedFile, DraftComment, PullRef, Side, Thread};
-use crate::session::{self, FileSources, Loaded, Revision, RevisionDiff, ViewedFiles, Visiting};
+use crate::model::{ChangedFile, CommitRange, DraftComment, PullRef, Side, Thread};
+use crate::session::{
+    self, FileSources, Loaded, Revision, RevisionDiff, Shown, ViewedFiles, Visiting,
+};
 use crate::store::Store;
 
 pub enum ReviewEvent {
@@ -249,12 +251,25 @@ impl Review {
             .map(|loaded| loaded.pull.head_sha.as_str())
     }
 
-    pub fn revision_shows_head(&self) -> bool {
-        match (self.revision(), self.head_sha()) {
-            (None, _) => true,
-            (Some(revision), Some(head)) => revision.range(head).is_some_and(|(_, to)| to == head),
-            (Some(_), None) => false,
-        }
+    /// The commits the diff on screen runs between, once loaded.
+    pub fn shown_commits(&self) -> Option<Shown> {
+        let loaded = self.loaded.as_ref()?;
+        let whole = CommitRange {
+            from: loaded.merge_base.clone(),
+            to: loaded.pull.head_sha.clone(),
+        };
+        let range = match self.revision() {
+            Some(revision) => {
+                let (from, to) = revision.range(&whole.to)?;
+                CommitRange { from, to }
+            }
+            None => whole.clone(),
+        };
+        Some(Shown {
+            range,
+            whole,
+            partial: self.shown.is_some(),
+        })
     }
 
     pub fn file_paths(&self) -> Vec<SharedString> {
@@ -697,12 +712,15 @@ impl Review {
     }
 
     pub(super) fn thread_positions(&self) -> Vec<(usize, DiffLinePosition)> {
+        let Some(shown) = self.shown_commits() else {
+            return Vec::new();
+        };
         let mut positions: Vec<(usize, DiffLinePosition)> = self
             .threads
             .iter()
             .enumerate()
             .filter_map(|(ix, thread)| {
-                let line = thread.line?;
+                let line = shown.thread_line(thread)?;
                 Some((
                     ix,
                     DiffLinePosition::new(
@@ -999,9 +1017,13 @@ impl Review {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.shown.is_some() {
+        let (Some(shown), Some(loaded)) = (self.shown_commits(), &self.loaded) else {
+            return;
+        };
+        let side = model_side(range.end_side());
+        if !shown.takes_comments(side, &loaded.pull) {
             cx.emit(ReviewEvent::Notify(
-                "Comments are anchored to the full diff; press escape to return to it first".into(),
+                "GitHub only takes comments on commits in the pull request, and this side shows one that no longer is".into(),
             ));
             return;
         }
@@ -1010,12 +1032,12 @@ impl Review {
         } else {
             (range.end(), range.start())
         };
-        let side = model_side(range.end_side());
         let target = EditorTarget::New {
             path: range.path().to_string(),
             side,
             start_line: (start < end).then_some(start as u64),
             line: end as u64,
+            on: shown.partial.then_some(shown.range),
         };
         self.open_editor(target, String::new(), window, cx);
     }

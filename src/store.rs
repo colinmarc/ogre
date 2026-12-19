@@ -7,7 +7,7 @@ use jiff::{SignedDuration, Timestamp};
 use rusqlite::{Connection, OptionalExtension as _, params};
 
 use crate::config::DiffLayout;
-use crate::model::{DraftComment, PullRef, ReviewVerdict, Side};
+use crate::model::{CommitRange, DraftComment, PullRef, ReviewVerdict, Side};
 
 const VISIT_ROTATION: SignedDuration = SignedDuration::from_mins(20);
 
@@ -61,7 +61,7 @@ impl Store {
 
     pub fn open(path: &std::path::Path) -> Result<Self> {
         let connection = Connection::open(path).with_context(|| format!("opening {path:?}"))?;
-        connection.execute_batch(SCHEMA)?;
+        prepare(&connection)?;
         Ok(Self {
             connection: Arc::new(Mutex::new(connection)),
         })
@@ -70,7 +70,7 @@ impl Store {
     #[cfg(test)]
     pub fn open_in_memory() -> Result<Self> {
         let connection = Connection::open_in_memory()?;
-        connection.execute_batch(SCHEMA)?;
+        prepare(&connection)?;
         Ok(Self {
             connection: Arc::new(Mutex::new(connection)),
         })
@@ -270,7 +270,7 @@ impl Store {
         let key = pull.to_string();
         self.with(|c| {
             let mut statement = c.prepare(
-                "SELECT id, path, side, start_line, line, body, reply_to, created_at FROM drafts WHERE pull = ?1 ORDER BY id",
+                "SELECT id, path, side, start_line, line, body, reply_to, created_at, from_sha, to_sha FROM drafts WHERE pull = ?1 ORDER BY id",
             )?;
             let rows = statement.query_map(params![key], |row| {
                 Ok((
@@ -282,11 +282,13 @@ impl Store {
                     row.get::<_, String>(5)?,
                     row.get::<_, Option<String>>(6)?,
                     row.get::<_, String>(7)?,
+                    row.get::<_, Option<String>>(8)?,
+                    row.get::<_, Option<String>>(9)?,
                 ))
             })?;
             let mut drafts = Vec::new();
             for row in rows {
-                let (id, path, side, start_line, line, body, reply_to, created_at) = row?;
+                let (id, path, side, start_line, line, body, reply_to, created_at, from, to) = row?;
                 drafts.push(DraftComment {
                     id,
                     path,
@@ -296,6 +298,7 @@ impl Store {
                     body,
                     reply_to,
                     created_at: created_at.parse()?,
+                    on: from.zip(to).map(|(from, to)| CommitRange { from, to }),
                 });
             }
             Ok(drafts)
@@ -306,7 +309,7 @@ impl Store {
         let key = pull.to_string();
         self.with(|c| {
             c.execute(
-                "INSERT INTO drafts (pull, path, side, start_line, line, body, reply_to, created_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+                "INSERT INTO drafts (pull, path, side, start_line, line, body, reply_to, created_at, from_sha, to_sha) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
                 params![
                     key,
                     draft.path,
@@ -316,6 +319,8 @@ impl Store {
                     draft.body,
                     draft.reply_to,
                     draft.created_at.to_string(),
+                    draft.on.as_ref().map(|on| on.from.as_str()),
+                    draft.on.as_ref().map(|on| on.to.as_str()),
                 ],
             )?;
             Ok(c.last_insert_rowid())
@@ -425,6 +430,21 @@ impl Store {
     }
 }
 
+/// Creates whatever tables are missing, and adds the columns that tables
+/// made by earlier versions lack.
+fn prepare(connection: &Connection) -> Result<()> {
+    connection.execute_batch(SCHEMA)?;
+    for column in ["from_sha", "to_sha"] {
+        let exists = connection
+            .prepare("SELECT 1 FROM pragma_table_info('drafts') WHERE name = ?1")?
+            .exists(params![column])?;
+        if !exists {
+            connection.execute_batch(&format!("ALTER TABLE drafts ADD COLUMN {column} TEXT"))?;
+        }
+    }
+    Ok(())
+}
+
 const SCHEMA: &str = r#"
 CREATE TABLE IF NOT EXISTS visits (
     pull TEXT PRIMARY KEY,
@@ -455,7 +475,9 @@ CREATE TABLE IF NOT EXISTS drafts (
     line INTEGER NOT NULL,
     body TEXT NOT NULL,
     reply_to TEXT,
-    created_at TEXT NOT NULL
+    created_at TEXT NOT NULL,
+    from_sha TEXT,
+    to_sha TEXT
 );
 CREATE INDEX IF NOT EXISTS drafts_pull ON drafts (pull);
 CREATE TABLE IF NOT EXISTS draft_reviews (
@@ -507,6 +529,23 @@ mod tests {
     }
 
     #[test]
+    fn older_stores_gain_the_columns_they_lack() -> Result<()> {
+        let connection = Connection::open_in_memory()?;
+        connection.execute_batch(
+            "CREATE TABLE drafts (id INTEGER PRIMARY KEY AUTOINCREMENT, pull TEXT NOT NULL, path TEXT NOT NULL, side TEXT NOT NULL, start_line INTEGER, line INTEGER NOT NULL, body TEXT NOT NULL, reply_to TEXT, created_at TEXT NOT NULL);
+             INSERT INTO drafts (pull, path, side, line, body, created_at) VALUES ('o/r#1', 'a.rs', 'RIGHT', 2, 'old', '2024-05-01T00:00:00Z');",
+        )?;
+        prepare(&connection)?;
+        prepare(&connection)?;
+        let store = Store {
+            connection: Arc::new(Mutex::new(connection)),
+        };
+        let drafts = store.drafts(&pull())?;
+        assert_eq!((drafts[0].body.as_str(), &drafts[0].on), ("old", &None));
+        Ok(())
+    }
+
+    #[test]
     fn drafts_round_trip() -> Result<()> {
         let store = Store::open_in_memory()?;
         let draft = DraftComment {
@@ -518,6 +557,10 @@ mod tests {
             body: "nit".into(),
             reply_to: None,
             created_at: Timestamp::now(),
+            on: Some(CommitRange {
+                from: "parent".into(),
+                to: "commit".into(),
+            }),
         };
         let id = store.insert_draft(&pull(), &draft)?;
         store.update_draft_body(id, "nit: rename")?;
@@ -525,6 +568,7 @@ mod tests {
         assert_eq!(drafts.len(), 1);
         assert_eq!(drafts[0].body, "nit: rename");
         assert_eq!(drafts[0].start_line, Some(3));
+        assert_eq!(drafts[0].on, draft.on);
         store.delete_draft(id)?;
         assert!(store.drafts(&pull())?.is_empty());
         Ok(())
@@ -698,6 +742,7 @@ mod tests {
             body: "left side".into(),
             reply_to: Some("thread-1".into()),
             created_at: Timestamp::now(),
+            on: None,
         };
         store.insert_draft(&pull(), &draft)?;
         let other = PullRef {

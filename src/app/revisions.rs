@@ -153,6 +153,12 @@ impl Review {
         if self.shown.is_none() {
             return;
         }
+        if self.editor.is_some() {
+            cx.emit(ReviewEvent::Notify(
+                "Finish or cancel your comment first".into(),
+            ));
+            return;
+        }
         self.show_full_diff(cx);
         self.selected_file = self.pull_files().first().map(|f| f.path.clone().into());
         cx.emit(ReviewEvent::Status("Showing the full pull request".into()));

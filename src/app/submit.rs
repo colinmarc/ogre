@@ -15,8 +15,9 @@ use gpui_kit::{
 
 use super::comments::kbd;
 use super::review::{Review, ReviewEvent};
-use crate::format::split_path;
+use crate::format::{short_sha, split_path};
 use crate::model::{DraftComment, ReviewVerdict};
+use crate::session;
 use crate::store::DraftReview;
 
 pub struct SubmitDialog {
@@ -198,10 +199,16 @@ impl Render for SubmitDialog {
                                                 .flex_none()
                                                 .font_family(cx.theme().mono_font_family.clone())
                                                 .text_color(muted)
-                                                .child(if draft.reply_to.is_some() {
-                                                    format!("{name} (reply)")
-                                                } else {
-                                                    format!("{name}:{}", draft.line)
+                                                .child(match &draft.on {
+                                                    _ if draft.reply_to.is_some() => {
+                                                        format!("{name} (reply)")
+                                                    }
+                                                    Some(on) => format!(
+                                                        "{name}:{} @ {}",
+                                                        draft.line,
+                                                        short_sha(on.commit(draft.side))
+                                                    ),
+                                                    None => format!("{name}:{}", draft.line),
                                                 }),
                                         )
                                         .child(div().flex_1().min_w_0().truncate().child(
@@ -372,14 +379,11 @@ impl Review {
         cx.notify();
         let client = self.client.clone();
         let store = self.store.clone();
-        let reference = self.reference.clone();
         let drafts = self.drafts.clone();
-        let head_sha = loaded.pull.head_sha.clone();
         self.in_background(
             cx,
             move || {
-                client.submit_review(&reference, &head_sha, verdict, &body, &drafts)?;
-                store.clear_drafts(&reference)?;
+                session::submit_review(&client, &store, &loaded, verdict, &body, &drafts)?;
                 anyhow::Ok(())
             },
             move |this, result, cx| {

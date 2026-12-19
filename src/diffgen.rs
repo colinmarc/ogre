@@ -4,7 +4,7 @@ use std::ops::Range;
 
 use similar::{DiffTag, TextDiff};
 
-use crate::model::{ChangedFile, FileStatus};
+use crate::model::{ChangedFile, FileStatus, Side};
 
 pub fn patch_from_github(files: &[ChangedFile]) -> String {
     let mut patch = String::new();
@@ -97,6 +97,62 @@ fn segment<'a>(old: &'a str, new: &'a str) -> Segmented<'a> {
         segments,
         groups,
     }
+}
+
+/// The line of `old` that line `line` of `new` was carried over from
+/// unchanged, both counted from one.
+pub fn unchanged_line(old: &str, new: &str, line: usize) -> Option<usize> {
+    let index = line.checked_sub(1)?;
+    segment(old, new)
+        .segments
+        .iter()
+        .find_map(|segment| match segment {
+            Segment::Equal { old, new } if new.contains(&index) => {
+                Some(old.start + index - new.start + 1)
+            }
+            _ => None,
+        })
+}
+
+/// Where a line sits in one file's patch, the way GitHub counts positions:
+/// the line under the first hunk header is 1, and later headers count too.
+pub fn patch_position(patch: &str, side: Side, line: u64) -> Option<u64> {
+    let (mut old, mut new) = (0, 0);
+    let mut started = false;
+    let mut position = 0;
+    for text in patch.lines() {
+        if let Some(header) = text.strip_prefix("@@ -") {
+            let mut starts = header.split([' ', ',']).filter(|part| !part.is_empty());
+            old = starts.next()?.parse().ok()?;
+            new = starts
+                .find_map(|part| part.strip_prefix('+'))?
+                .parse()
+                .ok()?;
+            position += u64::from(started);
+            started = true;
+            continue;
+        }
+        if !started {
+            continue;
+        }
+        position += 1;
+        let (on_old, on_new) = match text.as_bytes().first() {
+            Some(b'+') => (false, true),
+            Some(b'-') => (true, false),
+            Some(b'\\') => continue,
+            _ => (true, true),
+        };
+        let found = match side {
+            Side::Left => on_old && old == line,
+            Side::Right => on_new && new == line,
+        };
+        if found {
+            return Some(position);
+        }
+        old += u64::from(on_old);
+        new += u64::from(on_new);
+    }
+    None
 }
 
 pub fn change_groups<'a>(old: &'a str, new: &'a str) -> Vec<ChangeGroup<'a>> {
@@ -466,5 +522,34 @@ mod tests {
         assert_eq!(shown.noise_old, vec![2..4]);
         assert_eq!(shown.noise_new, vec![2..4]);
         assert_eq!((shown.additions, shown.deletions), (2, 2));
+    }
+
+    #[test]
+    fn lines_are_traced_back_only_when_unchanged() {
+        let old = "a\nb\nc\nd\n";
+        let new = "a\nx\ny\nb\nC\nd\n";
+        let traced: Vec<_> = (0..=7).map(|line| unchanged_line(old, new, line)).collect();
+        assert_eq!(
+            traced,
+            [None, Some(1), None, None, Some(2), None, Some(4), None]
+        );
+    }
+
+    #[test]
+    fn positions_count_every_line_under_the_first_header() {
+        let patch = "@@ -1,3 +1,3 @@\n a\n-b\n+B\n c\n\\ No newline at end of file\n@@ -10,2 +10,3 @@ fn x()\n j\n+k\n l";
+        let at = |side, line| patch_position(patch, side, line);
+        assert_eq!(at(Side::Left, 1), Some(1));
+        assert_eq!(at(Side::Right, 1), Some(1));
+        assert_eq!(at(Side::Left, 2), Some(2));
+        assert_eq!(at(Side::Right, 2), Some(3));
+        assert_eq!(at(Side::Right, 3), Some(4));
+        // The second header and the note about the newline are counted.
+        assert_eq!(at(Side::Left, 10), Some(7));
+        assert_eq!(at(Side::Right, 11), Some(8));
+        assert_eq!(at(Side::Left, 11), Some(9));
+        assert_eq!(at(Side::Right, 12), Some(9));
+        assert_eq!(at(Side::Right, 5), None);
+        assert_eq!(patch_position("", Side::Right, 1), None);
     }
 }

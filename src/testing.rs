@@ -68,6 +68,7 @@ pub fn thread(path: &str, line: Option<u64>, comments: Vec<Comment>) -> Thread {
         side: Side::Right,
         resolved: false,
         outdated: false,
+        original_commit: None,
         comments,
     }
 }

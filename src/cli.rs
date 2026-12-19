@@ -4,10 +4,10 @@ use anyhow::{Result, bail};
 use clap::{Args, Parser, Subcommand};
 use jiff::Timestamp;
 
-use crate::format::{relative, truncate};
+use crate::format::{relative, short_sha, truncate};
 use crate::github::Client;
 use crate::inbox;
-use crate::model::{DraftComment, PullRef, ReviewVerdict, Side};
+use crate::model::{Commit, CommitRange, DraftComment, PullRef, ReviewVerdict, Side};
 use crate::session::{self, Loaded, TimelineItem, Visiting};
 use crate::store::Store;
 
@@ -78,6 +78,11 @@ pub struct CommentLocation {
     pub start: Option<u64>,
     #[arg(long, default_value = "right", value_parser = ["left", "right"])]
     pub side: String,
+    #[arg(
+        long,
+        help = "Comment on one commit's diff rather than the whole pull request's (a SHA or the start of one)"
+    )]
+    pub commit: Option<String>,
 }
 
 pub fn run(command: Command) -> Result<()> {
@@ -102,7 +107,15 @@ pub fn run(command: Command) -> Result<()> {
             print_files(&mut out, &loaded)
         }
         Command::Comment { pull, at, message } => {
-            let id = store.insert_draft(&pull.parse()?, &at.draft(message))?;
+            let reference = pull.parse()?;
+            let on = match &at.commit {
+                Some(sha) => {
+                    let loaded = session::load(&client, &store, &reference, Visiting::Peek)?;
+                    Some(commit_range(&loaded.pull.commits, sha)?)
+                }
+                None => None,
+            };
+            let id = store.insert_draft(&reference, &at.draft(message, on))?;
             Ok(writeln!(out, "added pending comment {id}")?)
         }
         Command::Drafts { pull } => print_drafts(&mut out, &store.drafts(&pull.parse()?)?),
@@ -217,7 +230,7 @@ fn print_drafts(out: &mut impl Write, drafts: &[DraftComment]) -> Result<()> {
     for draft in drafts {
         writeln!(
             out,
-            "[{}] {}:{}{} ({:?})\n    {}",
+            "[{}] {}:{}{} ({:?}{})\n    {}",
             draft.id,
             draft.path,
             draft
@@ -226,6 +239,11 @@ fn print_drafts(out: &mut impl Write, drafts: &[DraftComment]) -> Result<()> {
                 .unwrap_or_default(),
             draft.line,
             draft.side,
+            draft
+                .on
+                .as_ref()
+                .map(|on| format!(" of {}", short_sha(&on.to)))
+                .unwrap_or_default(),
             draft.body.replace('\n', "\n    ")
         )?;
     }
@@ -245,14 +263,13 @@ fn submit(
     if drafts.is_empty() && message.trim().is_empty() && verdict != ReviewVerdict::Approve {
         bail!("nothing to submit: no pending comments and no message");
     }
-    let id = client.submit_review(reference, &loaded.pull.head_sha, verdict, message, &drafts)?;
-    store.clear_drafts(reference)?;
+    let id = session::submit_review(client, store, &loaded, verdict, message, &drafts)?;
     writeln!(out, "submitted review {id} with {} comments", drafts.len())?;
     Ok(())
 }
 
 impl CommentLocation {
-    fn draft(self, body: String) -> DraftComment {
+    fn draft(self, body: String, on: Option<CommitRange>) -> DraftComment {
         DraftComment {
             id: 0,
             path: self.path,
@@ -266,8 +283,24 @@ impl CommentLocation {
             body,
             reply_to: None,
             created_at: Timestamp::now(),
+            on,
         }
     }
+}
+
+/// The diff of the one commit whose SHA starts with `sha`.
+fn commit_range(commits: &[Commit], sha: &str) -> Result<CommitRange> {
+    let mut matching = commits.iter().filter(|commit| commit.sha.starts_with(sha));
+    let (Some(commit), None) = (matching.next(), matching.next()) else {
+        bail!("{sha:?} doesn't name exactly one commit of the pull request");
+    };
+    let Some(parent) = &commit.parent else {
+        bail!("commit {sha} has no parent to compare with");
+    };
+    Ok(CommitRange {
+        from: parent.clone(),
+        to: commit.sha.clone(),
+    })
 }
 
 fn print_show(out: &mut impl Write, loaded: &Loaded) -> Result<()> {
@@ -482,6 +515,7 @@ mod tests {
             body: "x".into(),
             reply_to: None,
             created_at: Timestamp::now(),
+            on: None,
         }];
         let text = shown(&loaded);
         assert!(text.contains("Since your last visit ("));
@@ -535,24 +569,44 @@ mod tests {
             line: 9,
             start,
             side: side.into(),
+            commit: None,
         };
-        let draft = location("left", Some(7)).draft("hi".into());
+        let draft = location("left", Some(7)).draft("hi".into(), None);
         assert_eq!(
             (draft.side, draft.start_line, draft.line),
             (Side::Left, Some(7), 9)
         );
         assert_eq!((draft.body.as_str(), draft.reply_to), ("hi", None));
-        assert_eq!(location("right", None).draft("x".into()).side, Side::Right);
+        assert_eq!(
+            location("right", None).draft("x".into(), None).side,
+            Side::Right
+        );
 
         let mut out = Vec::new();
-        let mut multiline = location("right", Some(7)).draft("one\ntwo".into());
+        let mut multiline = location("right", Some(7)).draft("one\ntwo".into(), None);
         multiline.id = 4;
-        let mut single = location("left", None).draft("three".into());
+        let on = commit_range(&[commit("abcdef0123", Some("parent"), 1)], "abc").unwrap();
+        let mut single = location("left", None).draft("three".into(), Some(on));
         single.id = 5;
         print_drafts(&mut out, &[multiline, single]).unwrap();
         assert_eq!(
             String::from_utf8(out).unwrap(),
-            "[4] a.rs:7-9 (Right)\n    one\n    two\n[5] a.rs:9 (Left)\n    three\n"
+            "[4] a.rs:7-9 (Right)\n    one\n    two\n[5] a.rs:9 (Left of abcdef0)\n    three\n"
         );
+    }
+
+    #[test]
+    fn a_commit_is_named_by_the_start_of_its_sha() {
+        let commits = [
+            commit("abc1", None, 1),
+            commit("abd2", Some("abc1"), 2),
+            commit("abd3", Some("abd2"), 3),
+        ];
+        let range = commit_range(&commits, "abd3").unwrap();
+        assert_eq!((range.from.as_str(), range.to.as_str()), ("abd2", "abd3"));
+        // Ambiguous, unknown, and a root commit with nothing to compare with.
+        for sha in ["abd", "ffff", "abc1"] {
+            assert!(commit_range(&commits, sha).is_err(), "{sha}");
+        }
     }
 }

@@ -8,10 +8,10 @@ use jiff::Timestamp;
 use crate::cache;
 use crate::diffgen;
 use crate::format::{plural, split_path};
-use crate::github::Client;
+use crate::github::{Client, CommitComment};
 use crate::model::{
-    ChangedFile, Comment, Commit, DraftComment, FileStatus, ForcePush, PullRef, PullRequest,
-    Review, Side, Thread,
+    ChangedFile, Comment, Commit, CommitRange, DraftComment, FileStatus, ForcePush, PullRef,
+    PullRequest, Review, ReviewVerdict, Side, Thread,
 };
 use crate::store::{Store, ViewedFile, Visit};
 
@@ -342,6 +342,170 @@ pub fn full_patch(files: &[ChangedFile], sources: &[FileSources]) -> String {
         }
     }
     patch
+}
+
+/// The diff on screen, and the whole pull request's for comparison.
+#[derive(Clone, Debug)]
+pub struct Shown {
+    pub range: CommitRange,
+    pub whole: CommitRange,
+    /// Whether `range` is a commit or some other part of the pull request.
+    pub partial: bool,
+}
+
+impl Shown {
+    /// The line a thread sits on in this diff, if it has one here. GitHub
+    /// keeps a thread's line in the whole diff up to date, which serves for
+    /// a side that shows the same commit as the whole diff does. Otherwise
+    /// the thread is on the line it was started on, in the commit it was
+    /// started on.
+    pub fn thread_line(&self, thread: &Thread) -> Option<u64> {
+        let commit = self.range.commit(thread.side);
+        if commit == self.whole.commit(thread.side)
+            && let Some(line) = thread.line
+        {
+            return Some(line);
+        }
+        let started_here =
+            thread.side == Side::Right && thread.original_commit.as_deref() == Some(commit);
+        thread
+            .original_line
+            .filter(|_| self.partial && started_here)
+    }
+
+    /// Whether a pending comment's line is one this diff shows: its side
+    /// shows the same commit as the diff the comment was written on.
+    pub fn has_draft(&self, draft: &DraftComment) -> bool {
+        let on = draft.on.as_ref().unwrap_or(&self.whole);
+        on.commit(draft.side) == self.range.commit(draft.side)
+    }
+
+    /// Whether GitHub can take a comment on `side`: only on commits that
+    /// are part of the pull request, or its merge base on the left.
+    pub fn takes_comments(&self, side: Side, pull: &PullRequest) -> bool {
+        let commit = self.range.commit(side);
+        commit == self.whole.commit(side) || pull.commits.iter().any(|c| c.sha == commit)
+    }
+}
+
+/// Rewrites a pending comment written on part of the pull request into the
+/// terms GitHub takes: a commit, and a line of the pull request's diff as
+/// it stood at that commit. Returns that commit with the comment.
+///
+/// GitHub numbers the right of that diff in the commit's files and the left
+/// in the merge base's. So a line on the right of the diff the comment was
+/// written on goes to the commit it leads to. A line on the left goes to the
+/// same commit when the merge base already had it, and otherwise to the right
+/// of the commit before, where it last stood.
+pub fn place_draft(
+    draft: &DraftComment,
+    head: &str,
+    merge_base: &str,
+    file_at: impl Fn(&str) -> Result<Option<String>>,
+) -> Result<(String, DraftComment)> {
+    let Some(on) = &draft.on else {
+        return Ok((head.to_string(), draft.clone()));
+    };
+    if draft.side == Side::Right || on.from == merge_base {
+        return Ok((on.to.clone(), draft.clone()));
+    }
+    let base = file_at(merge_base)?.unwrap_or_default();
+    let before = file_at(&on.from)?.unwrap_or_default();
+    let in_base = |line: u64| diffgen::unchanged_line(&base, &before, line as usize);
+    let start = draft.start_line.map(in_base);
+    Ok(match (start, in_base(draft.line)) {
+        (None, Some(line)) => (
+            on.to.clone(),
+            DraftComment {
+                line: line as u64,
+                ..draft.clone()
+            },
+        ),
+        (Some(Some(start)), Some(line)) => (
+            on.to.clone(),
+            DraftComment {
+                start_line: Some(start as u64),
+                line: line as u64,
+                ..draft.clone()
+            },
+        ),
+        _ => (
+            on.from.clone(),
+            DraftComment {
+                side: Side::Right,
+                ..draft.clone()
+            },
+        ),
+    })
+}
+
+/// Posts the pending comments and the verdict as one review. Comments written
+/// on a commit or some other part of the pull request are attached to the
+/// commit they belong to, by their position in GitHub's diff of the pull
+/// request up to that commit. Nothing is posted unless every one has a place.
+pub fn submit_review(
+    client: &Client,
+    store: &Store,
+    loaded: &Loaded,
+    verdict: ReviewVerdict,
+    body: &str,
+    drafts: &[DraftComment],
+) -> Result<u64> {
+    let pull = &loaded.pull;
+    let slug = pull.reference.repo_slug();
+    let (on_commits, on_whole): (Vec<_>, Vec<_>) = drafts
+        .iter()
+        .cloned()
+        .partition(|draft| draft.on.is_some() && draft.reply_to.is_none());
+    let mut patches: HashMap<String, Vec<ChangedFile>> = HashMap::new();
+    let mut comments = Vec::new();
+    for draft in &on_commits {
+        let (commit, placed) = place_draft(draft, &pull.head_sha, &loaded.merge_base, |sha| {
+            cache::fetch_file(client, &slug, sha, &draft.path)
+        })?;
+        if !patches.contains_key(&commit) {
+            let files = client.compare(&slug, &loaded.merge_base, &commit)?.files;
+            patches.insert(commit.clone(), files);
+        }
+        comments.push(commit_comment(commit, &placed, &patches)?);
+    }
+    let id = client.submit_review(
+        &pull.reference,
+        &pull.head_sha,
+        verdict,
+        body,
+        &on_whole,
+        &comments,
+    )?;
+    store.clear_drafts(&pull.reference)?;
+    Ok(id)
+}
+
+/// Finds a placed comment's line in GitHub's diff up to its commit.
+fn commit_comment(
+    commit: String,
+    placed: &DraftComment,
+    patches: &HashMap<String, Vec<ChangedFile>>,
+) -> Result<CommitComment> {
+    let position = patches
+        .get(&commit)
+        .and_then(|files| files.iter().find(|file| file.path == placed.path))
+        .and_then(|file| file.patch.as_deref())
+        .and_then(|patch| diffgen::patch_position(patch, placed.side, placed.line));
+    let Some(position) = position else {
+        anyhow::bail!(
+            "{}:{} isn't part of the pull request's diff at {}, so GitHub can't take a comment there",
+            placed.path,
+            placed.line,
+            crate::format::short_sha(&commit)
+        );
+    };
+    Ok(CommitComment {
+        commit,
+        path: placed.path.clone(),
+        position,
+        body: placed.body.clone(),
+    })
 }
 
 #[derive(Clone, Debug)]
@@ -1237,6 +1401,179 @@ mod tests {
         assert_eq!(continued.previous_head_sha.as_deref(), Some("zero"));
         let (_, head) = store.last_visit(&pull)?.unwrap();
         assert_eq!(head.as_deref(), Some("two"));
+        Ok(())
+    }
+
+    fn range(from: &str, to: &str) -> CommitRange {
+        CommitRange {
+            from: from.into(),
+            to: to.into(),
+        }
+    }
+
+    fn draft(
+        side: Side,
+        start_line: Option<u64>,
+        line: u64,
+        on: Option<CommitRange>,
+    ) -> DraftComment {
+        DraftComment {
+            id: line as i64,
+            path: "a.rs".into(),
+            side,
+            start_line,
+            line,
+            body: String::new(),
+            reply_to: None,
+            created_at: at(0),
+            on,
+        }
+    }
+
+    /// The whole pull request, or the commit `p` to `c` in the middle of it.
+    fn shown(partial: Option<(&str, &str)>) -> Shown {
+        let whole = range("merge-base", "head");
+        Shown {
+            range: partial.map_or(whole.clone(), |(from, to)| range(from, to)),
+            whole,
+            partial: partial.is_some(),
+        }
+    }
+
+    #[test]
+    fn pending_comments_show_where_their_commit_does() {
+        let whole = draft(Side::Right, None, 1, None);
+        let whole_left = draft(Side::Left, None, 1, None);
+        let on_commit = draft(Side::Right, None, 1, Some(range("p", "c")));
+        let on_removed = draft(Side::Left, None, 1, Some(range("p", "c")));
+        let has = |shown: &Shown| {
+            [&whole, &whole_left, &on_commit, &on_removed].map(|draft| shown.has_draft(draft))
+        };
+        assert_eq!(has(&shown(None)), [true, true, false, false]);
+        assert_eq!(has(&shown(Some(("p", "c")))), [false, false, true, true]);
+        // The commit after shows what `c` left on its left, the last commit
+        // shows the head on its right, and the first the merge base.
+        assert_eq!(has(&shown(Some(("c", "d")))), [false, false, false, false]);
+        assert_eq!(has(&shown(Some(("x", "c")))), [false, false, true, false]);
+        assert_eq!(
+            has(&shown(Some(("d", "head")))),
+            [true, false, false, false]
+        );
+        assert_eq!(
+            has(&shown(Some(("merge-base", "p")))),
+            [false, true, false, false]
+        );
+    }
+
+    #[test]
+    fn threads_show_on_the_commit_they_were_started_on() {
+        let mut current = thread("a.rs", Some(9), Vec::new());
+        current.original_line = Some(4);
+        current.original_commit = Some("c".into());
+        let mut outdated = current.clone();
+        outdated.line = None;
+        let mut left = current.clone();
+        left.side = Side::Left;
+        let lines =
+            |shown: &Shown| [&current, &outdated, &left].map(|thread| shown.thread_line(thread));
+        assert_eq!(lines(&shown(None)), [Some(9), None, Some(9)]);
+        assert_eq!(lines(&shown(Some(("p", "c")))), [Some(4), Some(4), None]);
+        assert_eq!(lines(&shown(Some(("d", "head")))), [Some(9), None, None]);
+        assert_eq!(
+            lines(&shown(Some(("merge-base", "p")))),
+            [None, None, Some(9)]
+        );
+    }
+
+    #[test]
+    fn comments_are_only_taken_on_commits_in_the_pull_request() {
+        let mut pull = pull_request();
+        pull.commits = vec![
+            commit("p", Some("merge-base"), 1),
+            commit("head", Some("p"), 2),
+        ];
+        let takes =
+            |shown: Shown| [Side::Left, Side::Right].map(|side| shown.takes_comments(side, &pull));
+        assert_eq!(takes(shown(None)), [true, true]);
+        assert_eq!(takes(shown(Some(("p", "head")))), [true, true]);
+        assert_eq!(takes(shown(Some(("merge-base", "p")))), [true, true]);
+        // A force-push away from a commit that is gone.
+        assert_eq!(takes(shown(Some(("gone", "head")))), [false, true]);
+        assert_eq!(takes(shown(Some(("p", "gone")))), [true, false]);
+    }
+
+    #[test]
+    fn pending_comments_are_placed_in_githubs_terms() -> Result<()> {
+        // The merge base, then the file before the commit commented on,
+        // which has already gained a line at the top.
+        let file_at = |sha: &str| {
+            Ok(Some(
+                match sha {
+                    "merge-base" => "one\ntwo\nthree\n",
+                    "p" => "zero\none\ntwo\nthree\n",
+                    other => panic!("unexpected fetch of {other}"),
+                }
+                .to_string(),
+            ))
+        };
+        let place = |draft: &DraftComment| -> Result<_> {
+            let (commit, placed) = place_draft(draft, "head", "merge-base", file_at)?;
+            Ok((commit, placed.side, placed.start_line, placed.line))
+        };
+        let on = || Some(range("p", "c"));
+        // The whole diff goes to the head as it is.
+        assert_eq!(
+            place(&draft(Side::Left, Some(2), 3, None))?,
+            ("head".into(), Side::Left, Some(2), 3)
+        );
+        // A line of the commit goes to the commit.
+        assert_eq!(
+            place(&draft(Side::Right, Some(2), 3, on()))?,
+            ("c".into(), Side::Right, Some(2), 3)
+        );
+        // A line the commit removed that the merge base had is counted there.
+        assert_eq!(
+            place(&draft(Side::Left, Some(3), 4, on()))?,
+            ("c".into(), Side::Left, Some(2), 3)
+        );
+        // One that an earlier commit added only exists in that commit.
+        assert_eq!(
+            place(&draft(Side::Left, None, 1, on()))?,
+            ("p".into(), Side::Right, None, 1)
+        );
+        assert_eq!(
+            place(&draft(Side::Left, Some(1), 2, on()))?,
+            ("p".into(), Side::Right, Some(1), 2)
+        );
+        // The first commit's left is the merge base itself: nothing to fetch.
+        assert_eq!(
+            place(&draft(Side::Left, None, 2, Some(range("merge-base", "p"))))?,
+            ("p".into(), Side::Left, None, 2)
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn a_placed_comment_is_found_in_the_diff_up_to_its_commit() -> Result<()> {
+        let mut changed = file("a.rs", FileStatus::Modified);
+        changed.patch = Some("@@ -1,2 +1,3 @@\n one\n+new\n two".into());
+        let patches = HashMap::from([("c".to_string(), vec![changed])]);
+        let mut placed = draft(Side::Right, None, 2, None);
+        placed.body = "why".into();
+        assert_eq!(
+            commit_comment("c".into(), &placed, &patches)?,
+            CommitComment {
+                commit: "c".into(),
+                path: "a.rs".into(),
+                position: 2,
+                body: "why".into(),
+            }
+        );
+        // A line outside the diff, a file outside it, and an unknown commit.
+        assert!(commit_comment("c".into(), &draft(Side::Right, None, 9, None), &patches).is_err());
+        placed.path = "b.rs".into();
+        assert!(commit_comment("c".into(), &placed, &patches).is_err());
+        assert!(commit_comment("d".into(), &placed, &patches).is_err());
         Ok(())
     }
 }
