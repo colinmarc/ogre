@@ -160,12 +160,20 @@ impl Workspace {
     }
 
     pub fn open_pull(&mut self, reference: PullRef, window: &mut Window, cx: &mut Context<Self>) {
+        let was_unread = self
+            .inbox
+            .update(cx, |inbox, cx| inbox.mark_read(&reference, cx));
         if let Some(ix) = self
             .reviews
             .iter()
             .position(|open| open.reference == reference)
         {
             let open = self.reviews.remove(ix);
+            if was_unread {
+                // Something happened since this review was loaded. Reloading
+                // shows it, and moves the visit past it.
+                open.review.update(cx, |review, cx| review.refresh(cx));
+            }
             let review = open.review.read(cx);
             self.status = None;
             window.set_window_title(&match review.window_title() {

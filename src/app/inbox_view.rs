@@ -244,6 +244,27 @@ impl InboxView {
         }
     }
 
+    /// Shows `reference` as read, now that it has been opened. The review
+    /// records the visit itself. Returns whether it was unread.
+    pub fn mark_read(&mut self, reference: &PullRef, cx: &mut Context<Self>) -> bool {
+        let mut was_unread = false;
+        for entry in self
+            .sections
+            .iter_mut()
+            .flat_map(|section| section.pulls.iter_mut())
+        {
+            if entry.pull.reference == *reference && entry.unread {
+                entry.unread = false;
+                was_unread = true;
+            }
+        }
+        if was_unread {
+            self.rebuild_rows();
+            cx.notify();
+        }
+        was_unread
+    }
+
     pub fn mark_all_read(&mut self, cx: &mut Context<Self>) {
         let mut rows = (*self.rows).clone();
         for row in rows.iter_mut() {
