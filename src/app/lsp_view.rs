@@ -75,7 +75,6 @@ pub struct LspView {
     link: Option<(DiffLinePosition, Range<usize>)>,
     hovered_word: Option<(DiffLinePosition, Range<usize>)>,
     last_text: Option<DiffTextPosition>,
-    announced_ready: bool,
     busy: bool,
     _poll: Task<()>,
 }
@@ -92,7 +91,6 @@ impl Default for LspView {
             link: None,
             hovered_word: None,
             last_text: None,
-            announced_ready: false,
             busy: false,
             _poll: Task::ready(()),
         }
@@ -363,16 +361,6 @@ impl Review {
                             .filter_map(|w| this.lsp.running(w))
                             .map(|s| s.status())
                             .collect::<Vec<_>>();
-                        let head_ready = this
-                            .lsp
-                            .running(Workspace::Head)
-                            .is_some_and(|s| s.status() == ServerStatus::Ready);
-                        if head_ready && !this.lsp.announced_ready {
-                            this.lsp.announced_ready = true;
-                            cx.emit(ReviewEvent::Notify(
-                                "rust-analyzer is ready: hover a symbol for docs, double-click or ⌘-click to jump to its definition".into(),
-                            ));
-                        }
                         statuses
                             .iter()
                             .all(|s| matches!(s, ServerStatus::Ready | ServerStatus::Failed(_)))
