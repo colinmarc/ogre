@@ -10,8 +10,8 @@ use crate::diffgen;
 use crate::format::{plural, split_path};
 use crate::github::{Client, CommitComment};
 use crate::model::{
-    ChangedFile, Comment, Commit, CommitRange, DraftComment, FileStatus, ForcePush, PullRef,
-    PullRequest, Review, ReviewVerdict, Side, Thread,
+    ChangedFile, Comment, Commit, CommitRange, DraftComment, FileStatus, ForcePush, Note,
+    NoteLocation, PullRef, PullRequest, Review, ReviewVerdict, Side, Thread,
 };
 use crate::store::{Store, ViewedFile, Visit};
 
@@ -22,6 +22,7 @@ pub struct Loaded {
     pub merge_base: String,
     pub visit: Visit,
     pub drafts: Vec<DraftComment>,
+    pub notes: Vec<Note>,
     pub viewed: Vec<ViewedFile>,
 }
 
@@ -210,6 +211,7 @@ pub fn load(
     let merge_base = client.merge_base(reference, &pull.base_sha, &pull.head_sha)?;
     let visit = resolve_visit(store, reference, &pull.head_sha, visiting)?;
     let drafts = store.drafts(reference)?;
+    let notes = store.notes(reference)?;
     let viewed = store.viewed_files(reference)?;
     Ok(Loaded {
         pull,
@@ -217,6 +219,7 @@ pub fn load(
         merge_base,
         visit,
         drafts,
+        notes,
         viewed,
     })
 }
@@ -376,8 +379,17 @@ impl Shown {
     /// Whether a pending comment's line is one this diff shows: its side
     /// shows the same commit as the diff the comment was written on.
     pub fn has_draft(&self, draft: &DraftComment) -> bool {
-        let on = draft.on.as_ref().unwrap_or(&self.whole);
-        on.commit(draft.side) == self.range.commit(draft.side)
+        self.has_line(draft.side, draft.on.as_ref())
+    }
+
+    /// The same for a private note.
+    pub fn has_note(&self, at: &NoteLocation) -> bool {
+        self.has_line(at.side, at.on.as_ref())
+    }
+
+    fn has_line(&self, side: Side, on: Option<&CommitRange>) -> bool {
+        let on = on.unwrap_or(&self.whole);
+        on.commit(side) == self.range.commit(side)
     }
 
     /// Whether GitHub can take a comment on `side`: only on commits that

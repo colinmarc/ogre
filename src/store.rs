@@ -7,7 +7,7 @@ use jiff::{SignedDuration, Timestamp};
 use rusqlite::{Connection, OptionalExtension as _, params};
 
 use crate::config::DiffLayout;
-use crate::model::{CommitRange, DraftComment, PullRef, ReviewVerdict, Side};
+use crate::model::{CommitRange, DraftComment, Note, NoteLocation, PullRef, ReviewVerdict, Side};
 
 const VISIT_ROTATION: SignedDuration = SignedDuration::from_mins(20);
 
@@ -353,6 +353,98 @@ impl Store {
         })
     }
 
+    pub fn notes(&self, pull: &PullRef) -> Result<Vec<Note>> {
+        let key = pull.to_string();
+        self.with(|c| {
+            let mut statement = c.prepare(
+                "SELECT id, path, side, start_line, line, body, by_agent, created_at, from_sha, to_sha FROM notes WHERE pull = ?1 ORDER BY id",
+            )?;
+            let rows = statement.query_map(params![key], |row| {
+                Ok((
+                    row.get::<_, i64>(0)?,
+                    row.get::<_, Option<String>>(1)?,
+                    row.get::<_, Option<String>>(2)?,
+                    row.get::<_, Option<i64>>(3)?,
+                    row.get::<_, Option<i64>>(4)?,
+                    row.get::<_, String>(5)?,
+                    row.get::<_, bool>(6)?,
+                    row.get::<_, String>(7)?,
+                    row.get::<_, Option<String>>(8)?,
+                    row.get::<_, Option<String>>(9)?,
+                ))
+            })?;
+            let mut notes = Vec::new();
+            for row in rows {
+                let (id, path, side, start_line, line, body, by_agent, created_at, from, to) = row?;
+                notes.push(Note {
+                    id,
+                    at: path.zip(line).map(|(path, line)| NoteLocation {
+                        path,
+                        side: if side.as_deref() == Some("LEFT") {
+                            Side::Left
+                        } else {
+                            Side::Right
+                        },
+                        start_line: start_line.map(|l| l as u64),
+                        line: line as u64,
+                        on: from.zip(to).map(|(from, to)| CommitRange { from, to }),
+                    }),
+                    body,
+                    by_agent,
+                    created_at: created_at.parse()?,
+                });
+            }
+            Ok(notes)
+        })
+    }
+
+    pub fn insert_note(&self, pull: &PullRef, note: &Note) -> Result<i64> {
+        let key = pull.to_string();
+        let at = note.at.as_ref();
+        let on = at.and_then(|at| at.on.as_ref());
+        self.with(|c| {
+            c.execute(
+                "INSERT INTO notes (pull, path, side, start_line, line, body, by_agent, created_at, from_sha, to_sha) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+                params![
+                    key,
+                    at.map(|at| at.path.as_str()),
+                    at.map(|at| at.side.api_name()),
+                    at.and_then(|at| at.start_line).map(|l| l as i64),
+                    at.map(|at| at.line as i64),
+                    note.body,
+                    note.by_agent,
+                    note.created_at.to_string(),
+                    on.map(|on| on.from.as_str()),
+                    on.map(|on| on.to.as_str()),
+                ],
+            )?;
+            Ok(c.last_insert_rowid())
+        })
+    }
+
+    pub fn update_note_body(&self, id: i64, body: &str) -> Result<()> {
+        self.with(|c| {
+            c.execute(
+                "UPDATE notes SET body = ?2 WHERE id = ?1",
+                params![id, body],
+            )?;
+            Ok(())
+        })
+    }
+
+    /// Deletes one of a pull request's notes. Returns whether it had a note
+    /// with that id.
+    pub fn delete_note(&self, pull: &PullRef, id: i64) -> Result<bool> {
+        let key = pull.to_string();
+        self.with(|c| {
+            let deleted = c.execute(
+                "DELETE FROM notes WHERE pull = ?1 AND id = ?2",
+                params![key, id],
+            )?;
+            Ok(deleted > 0)
+        })
+    }
+
     pub fn draft_review(&self, pull: &PullRef) -> Result<DraftReview> {
         let key = pull.to_string();
         self.with(|c| {
@@ -480,6 +572,20 @@ CREATE TABLE IF NOT EXISTS drafts (
     to_sha TEXT
 );
 CREATE INDEX IF NOT EXISTS drafts_pull ON drafts (pull);
+CREATE TABLE IF NOT EXISTS notes (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    pull TEXT NOT NULL,
+    path TEXT,
+    side TEXT,
+    start_line INTEGER,
+    line INTEGER,
+    body TEXT NOT NULL,
+    by_agent INTEGER NOT NULL DEFAULT 0,
+    created_at TEXT NOT NULL,
+    from_sha TEXT,
+    to_sha TEXT
+);
+CREATE INDEX IF NOT EXISTS notes_pull ON notes (pull);
 CREATE TABLE IF NOT EXISTS draft_reviews (
     pull TEXT PRIMARY KEY,
     body TEXT NOT NULL,
@@ -758,6 +864,56 @@ mod tests {
         assert!(store.drafts(&pull())?.is_empty());
         assert_eq!(store.draft_review(&pull())?.body, "");
         assert_eq!(store.drafts(&other)?.len(), 1);
+        Ok(())
+    }
+
+    #[test]
+    fn notes_round_trip_and_outlive_the_pending_review() -> Result<()> {
+        let store = Store::open_in_memory()?;
+        let on_lines = Note {
+            id: 0,
+            at: Some(NoteLocation {
+                path: "src/main.rs".into(),
+                side: Side::Left,
+                start_line: Some(3),
+                line: 5,
+                on: Some(CommitRange {
+                    from: "parent".into(),
+                    to: "commit".into(),
+                }),
+            }),
+            body: "check this".into(),
+            by_agent: true,
+            created_at: Timestamp::now(),
+        };
+        let on_pull = Note {
+            at: None,
+            body: "overall".into(),
+            by_agent: false,
+            ..on_lines.clone()
+        };
+        let first = store.insert_note(&pull(), &on_lines)?;
+        let second = store.insert_note(&pull(), &on_pull)?;
+        store.update_note_body(second, "overall: fine")?;
+        store.clear_drafts(&pull())?;
+
+        let notes = store.notes(&pull())?;
+        assert_eq!(notes.len(), 2);
+        assert_eq!(notes[0].at, on_lines.at);
+        assert_eq!((notes[0].by_agent, notes[0].author()), (true, "agent"));
+        assert_eq!(notes[1].at, None);
+        assert_eq!(notes[1].body, "overall: fine");
+        assert_eq!((notes[1].by_agent, notes[1].author()), (false, "you"));
+
+        let other = PullRef {
+            number: 2,
+            ..pull()
+        };
+        assert!(store.notes(&other)?.is_empty());
+        assert!(!store.delete_note(&other, first)?);
+        assert!(store.delete_note(&pull(), first)?);
+        assert!(!store.delete_note(&pull(), first)?);
+        assert_eq!(store.notes(&pull())?.len(), 1);
         Ok(())
     }
 

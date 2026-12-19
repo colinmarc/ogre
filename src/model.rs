@@ -397,6 +397,36 @@ pub struct DraftComment {
     pub on: Option<CommitRange>,
 }
 
+/// A note on a pull request that stays on this machine. Unlike a pending
+/// comment it is never part of a review, and never sent to GitHub.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Note {
+    pub id: i64,
+    /// The lines it is about. None for a note on the pull request as a whole.
+    pub at: Option<NoteLocation>,
+    pub body: String,
+    /// Whether an agent wrote it, rather than the person reviewing.
+    pub by_agent: bool,
+    pub created_at: Timestamp,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NoteLocation {
+    pub path: String,
+    pub side: Side,
+    pub start_line: Option<u64>,
+    pub line: u64,
+    /// The diff the note was written on, as for a [`DraftComment`].
+    pub on: Option<CommitRange>,
+}
+
+impl Note {
+    /// Who wrote it, as shown next to it.
+    pub fn author(&self) -> &'static str {
+        if self.by_agent { "agent" } else { "you" }
+    }
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ReviewVerdict {
     Approve,

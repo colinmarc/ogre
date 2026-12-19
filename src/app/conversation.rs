@@ -1,6 +1,10 @@
 use gpui_kit::component::{
-    ActiveTheme as _, Icon, IconName, Sizable as _, StyledExt as _, diff::DiffLinePosition, h_flex,
-    scroll::ScrollableElement as _, v_flex,
+    ActiveTheme as _, Icon, IconName, Sizable as _, StyledExt as _,
+    button::{Button, ButtonVariants as _},
+    diff::DiffLinePosition,
+    h_flex,
+    scroll::ScrollableElement as _,
+    v_flex,
 };
 use gpui_kit::{
     AnyElement, App, Context, Hsla, InteractiveElement as _, IntoElement, ParentElement as _,
@@ -13,7 +17,7 @@ use super::comments::avatar;
 use super::reactions::{reaction_picker, reaction_pills};
 use super::review::{Review, diff_side};
 use crate::format::{first_line, plural, relative, short_sha, split_path, truncate};
-use crate::model::{Comment, Commit, ForcePush, Review as PullReview, ReviewState, Thread};
+use crate::model::{Comment, Commit, ForcePush, Note, Review as PullReview, ReviewState, Thread};
 use crate::session::Revision;
 use crate::session::{self, TimelineItem};
 
@@ -135,6 +139,131 @@ impl Review {
                 cx.notify();
             }
         }
+    }
+
+    /// Shows the lines a private note is about, going to the diff it was
+    /// written on if that isn't the one on screen.
+    fn jump_to_note(&mut self, note_id: i64, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(at) = self
+            .notes
+            .iter()
+            .find(|n| n.id == note_id)
+            .and_then(|n| n.at.clone())
+        else {
+            return;
+        };
+        let position = DiffLinePosition::new(at.path.clone(), diff_side(at.side), at.line as usize);
+        let on_screen = |this: &Self| this.shown_commits().is_some_and(|s| s.has_note(&at));
+        if !on_screen(self) {
+            let Some(on) = &at.on else {
+                self.show_full_diff_at(Some(position.clone()), cx);
+                self.selected_file = Some(position.path().clone());
+                cx.notify();
+                return;
+            };
+            let commit = self.loaded.as_ref().and_then(|loaded| {
+                let commits = loaded.pull.commits.iter().enumerate();
+                commits
+                    .filter(|(_, c)| c.sha == on.to && c.parent.as_ref() == Some(&on.from))
+                    .map(|(index, commit)| Revision::Commit {
+                        index,
+                        commit: commit.clone(),
+                    })
+                    .next()
+            });
+            let Some(commit) = commit else {
+                cx.emit(super::review::ReviewEvent::Notify(format!(
+                    "That note is on commit {}, which is no longer in the pull request",
+                    short_sha(&on.to)
+                )));
+                return;
+            };
+            self.show_revision(commit, window, cx);
+            // The commit's diff may still be on its way, with nothing to
+            // scroll to yet.
+            if !on_screen(self) || self.diff.read(cx).files().is_empty() {
+                return;
+            }
+        }
+        self.selected_file = Some(position.path().clone());
+        self.diff.update(cx, |state, cx| {
+            state.set_file_collapsed(position.path(), false, cx);
+            state.scroll_to_line(position, cx);
+        });
+        cx.notify();
+    }
+
+    fn render_note_row(&self, note: &Note, cx: &Context<Self>) -> AnyElement {
+        let muted = cx.theme().muted_foreground;
+        let note_id = note.id;
+        let location = note.at.as_ref().map(|at| {
+            let (_, name) = split_path(&at.path);
+            match &at.on {
+                Some(on) => format!("{name}:{} in {}", at.line, short_sha(on.commit(at.side))),
+                None => format!("{name}:{}", at.line),
+            }
+        });
+        let on_lines = location.is_some();
+        row(
+            SharedString::from(format!("private-note-{note_id}")),
+            false,
+            false,
+            cx,
+        )
+        .when(!on_lines, |this| this.cursor_default())
+        .child(
+            v_flex()
+                .flex_1()
+                .min_w_0()
+                .gap_0p5()
+                .text_color(cx.theme().foreground.opacity(0.7))
+                .child(
+                    h_flex()
+                        .gap_2()
+                        .text_xs()
+                        .text_color(muted)
+                        // Quieter than a thread: no avatar, and a name only
+                        // for a note that isn't the reviewer's own.
+                        .when(note.by_agent, |this| this.child("agent"))
+                        .child(
+                            div()
+                                .font_family(cx.theme().mono_font_family.clone())
+                                .text_color(muted)
+                                .truncate()
+                                .min_w_0()
+                                .child(location.unwrap_or_default()),
+                        )
+                        .child(div().flex_1())
+                        .child(div().text_color(muted).child(relative(note.created_at))),
+                )
+                // A note on lines is a line here and in full in the diff; one
+                // on the pull request has nowhere else to be read.
+                .child(body_preview(
+                    format!("private-note-body-{note_id}"),
+                    &note.body,
+                    !on_lines,
+                    cx,
+                )),
+        )
+        .child(if on_lines {
+            jump_icon(cx)
+        } else {
+            Button::new(SharedString::from(format!("delete-private-note-{note_id}")))
+                .ghost()
+                .xsmall()
+                .icon(gpui_kit::assets::IconName::Trash)
+                .tooltip("Delete note")
+                .on_click(
+                    cx.listener(move |this, _, window, cx| this.delete_note(note_id, window, cx)),
+                )
+                .into_any_element()
+        })
+        .when(on_lines, |this| {
+            this.on_click(
+                cx.listener(move |this, _, window, cx| this.jump_to_note(note_id, window, cx)),
+            )
+        })
+        .into_any_element()
     }
 
     pub fn render_conversation(
@@ -260,6 +389,19 @@ impl Review {
         }
 
         let mut rows: Vec<AnyElement> = Vec::new();
+        if !self.notes.is_empty() {
+            rows.push(section_header(
+                "Private notes",
+                format!("{} · only on this machine", self.notes.len()),
+                cx,
+            ));
+            // Notes on the pull request first, then the ones on lines.
+            let (on_pull, on_lines): (Vec<_>, Vec<_>) =
+                self.notes.iter().partition(|note| note.at.is_none());
+            for note in on_pull.into_iter().chain(on_lines) {
+                rows.push(self.render_note_row(note, cx));
+            }
+        }
         rows.push(section_header(
             "Open threads",
             format!("{}", thread_rows.len()),

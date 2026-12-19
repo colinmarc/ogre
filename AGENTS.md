@@ -30,4 +30,4 @@ and read state are local to the driven session.
 
 For reading or acting on pull requests rather than testing the UI, the CLI is
 simpler: `ogre list`, `show`, `diff`, `files`, `comment`, `drafts`, `submit`,
-`seen` (see `ogre --help`).
+`note`, `notes`, `seen` (see `ogre --help`).

@@ -22,7 +22,7 @@ use jiff::Timestamp;
 use super::reactions::{reaction_picker, reaction_pills};
 use super::review::{Review, ReviewEvent, diff_side};
 use crate::format::{absolute, relative};
-use crate::model::{Comment, CommitRange, DraftComment, Side, Thread};
+use crate::model::{Comment, CommitRange, DraftComment, Note, NoteLocation, Side, Thread};
 use crate::session::Shown;
 
 #[derive(Clone, Debug)]
@@ -44,13 +44,18 @@ pub enum EditorTarget {
     EditDraft {
         draft_id: i64,
     },
+    EditNote {
+        note_id: i64,
+    },
 }
 
-/// What saving an editor's contents does to the pending review.
+/// What saving an editor's contents does to the pending review, or to a
+/// private note.
 #[derive(Debug, PartialEq, Eq)]
 pub enum Edit {
     Insert(DraftComment),
     Rewrite { draft_id: i64, body: String },
+    RewriteNote { note_id: i64, body: String },
 }
 
 impl EditorTarget {
@@ -78,6 +83,7 @@ impl EditorTarget {
                 None,
             ),
             EditorTarget::EditDraft { draft_id } => return Edit::Rewrite { draft_id, body },
+            EditorTarget::EditNote { note_id } => return Edit::RewriteNote { note_id, body },
         };
         Edit::Insert(DraftComment {
             id: 0,
@@ -89,6 +95,34 @@ impl EditorTarget {
             reply_to,
             created_at: Timestamp::now(),
             on,
+        })
+    }
+
+    /// The private note to keep instead, when the editor is for a new
+    /// comment: on the same lines, and the reviewer's own.
+    pub fn note(&self, body: String) -> Option<Note> {
+        let EditorTarget::New {
+            path,
+            side,
+            start_line,
+            line,
+            on,
+        } = self
+        else {
+            return None;
+        };
+        Some(Note {
+            id: 0,
+            at: Some(NoteLocation {
+                path: path.clone(),
+                side: *side,
+                start_line: *start_line,
+                line: *line,
+                on: on.clone(),
+            }),
+            body,
+            by_agent: false,
+            created_at: Timestamp::now(),
         })
     }
 }
@@ -142,6 +176,7 @@ pub struct AnnotationModel {
     threads: Arc<Vec<Thread>>,
     thread_index: HashMap<String, usize>,
     drafts: Arc<Vec<DraftComment>>,
+    notes: Arc<Vec<Note>>,
     editor: Option<(Entity<TextareaState>, EditorTarget)>,
     viewer: String,
     viewer_avatar: Option<String>,
@@ -167,6 +202,7 @@ impl AnnotationModel {
             threads: review.threads.clone(),
             thread_index,
             drafts: review.drafts.clone(),
+            notes: review.notes.clone(),
             editor: review
                 .editor
                 .as_ref()
@@ -224,6 +260,15 @@ impl AnnotationModel {
                 ),
             ));
         }
+        for note in self.notes.iter() {
+            let Some(at) = note.at.as_ref().filter(|at| shown.has_note(at)) else {
+                continue;
+            };
+            annotations.push(DiffAnnotation::line(
+                SharedString::from(format!("note-{}", note.id)),
+                DiffLinePosition::new(at.path.clone(), diff_side(at.side), at.line as usize),
+            ));
+        }
         if let Some((
             _,
             EditorTarget::New {
@@ -264,6 +309,20 @@ impl AnnotationModel {
                     "Pending comment",
                     accent,
                 ),
+                None => return div().into_any_element(),
+            }
+        } else if let Some(note_id) = id.strip_prefix("note-").and_then(|s| s.parse::<i64>().ok()) {
+            let editing = matches!(
+                &self.editor,
+                Some((_, EditorTarget::EditNote { note_id: id })) if *id == note_id
+            );
+            match self.notes.iter().find(|n| n.id == note_id) {
+                Some(_) if editing => (
+                    self.render_editor(None, window, cx),
+                    "Private note",
+                    cx.theme().muted_foreground,
+                ),
+                Some(note) => return self.render_note(note, location, cx),
                 None => return div().into_any_element(),
             }
         } else if let Some(&ix) = self.thread_index.get(&id) {
@@ -623,6 +682,113 @@ impl AnnotationModel {
             .into_any_element()
     }
 
+    /// A private note, kept quieter than a thread or a pending comment: no
+    /// frame, avatar or color, and muted text. An agent's says so; the
+    /// reviewer's own needs no name.
+    fn render_note(&self, note: &Note, location: String, cx: &mut App) -> AnyElement {
+        let review = self.review.clone();
+        let delete_review = self.review.clone();
+        let note_id = note.id;
+        let body = note.body.clone();
+        let muted = cx.theme().muted_foreground;
+        let when = match relative(note.created_at).as_str() {
+            "now" => "just now".to_string(),
+            ago => format!("{ago} ago"),
+        };
+        div()
+            .w_full()
+            .py_1()
+            .font_family(cx.theme().font_family.clone())
+            .child(
+                v_flex()
+                    .w_full()
+                    .max_w(gpui_kit::rems(64.))
+                    .px_3()
+                    .py_1()
+                    .border_l_2()
+                    .border_color(cx.theme().border)
+                    .child(
+                        h_flex()
+                            .h_5()
+                            .gap_1p5()
+                            .text_xs()
+                            .text_color(muted)
+                            .child(if note.by_agent {
+                                "Private note from an agent"
+                            } else {
+                                "Private note"
+                            })
+                            .child(
+                                div()
+                                    .id(SharedString::from(format!("when-note-{note_id}")))
+                                    .tooltip({
+                                        let at = absolute(note.created_at);
+                                        move |window, cx| {
+                                            gpui_kit::component::tooltip::Tooltip::new(at.clone())
+                                                .build(window, cx)
+                                        }
+                                    })
+                                    .child(format!("· {when}")),
+                            )
+                            .child(div().flex_1())
+                            .child(
+                                Button::new(SharedString::from(format!("edit-note-{note_id}")))
+                                    .ghost()
+                                    .xsmall()
+                                    .icon(
+                                        Icon::new(gpui_kit::assets::IconName::Pencil)
+                                            .text_color(muted),
+                                    )
+                                    .tooltip("Edit note")
+                                    .on_click(move |_, window, cx| {
+                                        let _ = review.update(cx, |this, cx| {
+                                            this.open_editor(
+                                                EditorTarget::EditNote { note_id },
+                                                body.clone(),
+                                                window,
+                                                cx,
+                                            )
+                                        });
+                                    }),
+                            )
+                            .child(
+                                Button::new(SharedString::from(format!("delete-note-{note_id}")))
+                                    .ghost()
+                                    .xsmall()
+                                    .icon(
+                                        Icon::new(gpui_kit::assets::IconName::Trash)
+                                            .text_color(muted),
+                                    )
+                                    .tooltip("Delete note")
+                                    .on_click(move |_, window, cx| {
+                                        let _ = delete_review.update(cx, |this, cx| {
+                                            this.delete_note(note_id, window, cx)
+                                        });
+                                    }),
+                            )
+                            .child(
+                                div()
+                                    .pl_1()
+                                    .font_family(cx.theme().mono_font_family.clone())
+                                    .child(location),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .text_sm()
+                            .text_color(cx.theme().foreground.opacity(0.7))
+                            .child(
+                                TextView::markdown(
+                                    SharedString::from(format!("md-note-{note_id}")),
+                                    note.body.clone(),
+                                )
+                                .selectable(true),
+                            ),
+                    ),
+            )
+            .into_any_element()
+    }
+
     fn render_editor(
         &self,
         thread: Option<&str>,
@@ -635,6 +801,9 @@ impl AnnotationModel {
         let review = self.review.clone();
         let cancel_review = self.review.clone();
         let submit_review = self.review.clone();
+        let note_review = self.review.clone();
+        let is_new = matches!(target, EditorTarget::New { .. });
+        let is_note = matches!(target, EditorTarget::EditNote { .. });
         let title = match target {
             EditorTarget::New {
                 start_line: Some(start),
@@ -646,6 +815,7 @@ impl AnnotationModel {
             EditorTarget::New { line, .. } => format!("Comment on line {line}"),
             EditorTarget::Reply { .. } => "Reply".to_string(),
             EditorTarget::EditDraft { .. } => "Edit pending comment".to_string(),
+            EditorTarget::EditNote { .. } => "Edit private note".to_string(),
         };
         // The primary action is the accent color on the same quiet button as
         // Cancel, not a filled one.
@@ -698,25 +868,43 @@ impl AnnotationModel {
                             .xsmall()
                             .rounded(ButtonRounded::Small)
                             .label(match target {
-                                EditorTarget::EditDraft { .. } => "Save",
+                                EditorTarget::EditDraft { .. } | EditorTarget::EditNote { .. } => {
+                                    "Save"
+                                }
                                 _ => "Add to review",
                             })
                             .on_click(move |_, window, cx| {
                                 let _ = review.update(cx, |this, cx| this.save_comment(window, cx));
                             }),
                     )
-                    .child(
-                        Button::new("submit-comment-now")
-                            .ghost()
-                            .xsmall()
-                            .rounded(ButtonRounded::Small)
-                            .label("Submit now")
-                            .disabled(self.submitting)
-                            .on_click(move |_, window, cx| {
-                                let _ = submit_review
-                                    .update(cx, |this, cx| this.submit_comment_now(window, cx));
-                            }),
-                    )
+                    .when(!is_note, |this| {
+                        this.child(
+                            Button::new("submit-comment-now")
+                                .ghost()
+                                .xsmall()
+                                .rounded(ButtonRounded::Small)
+                                .label("Submit now")
+                                .disabled(self.submitting)
+                                .on_click(move |_, window, cx| {
+                                    let _ = submit_review
+                                        .update(cx, |this, cx| this.submit_comment_now(window, cx));
+                                }),
+                        )
+                    })
+                    .when(is_new, |this| {
+                        this.child(
+                            Button::new("save-private-note")
+                                .ghost()
+                                .xsmall()
+                                .rounded(ButtonRounded::Small)
+                                .label("Keep as private note")
+                                .tooltip("Saved on this machine only, never sent to GitHub")
+                                .on_click(move |_, window, cx| {
+                                    let _ = note_review
+                                        .update(cx, |this, cx| this.save_private_note(window, cx));
+                                }),
+                        )
+                    })
                     .child(
                         Button::new("cancel-comment")
                             .ghost()
@@ -738,8 +926,8 @@ impl Review {
         self.save_editor(window, cx);
     }
 
-    /// Saves what's in the editor as a pending comment and closes it,
-    /// returning the comment's id. An empty editor stays open.
+    /// Saves what's in the editor and closes it, returning the pending
+    /// comment's id if that is what it was. An empty editor stays open.
     fn save_editor(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Option<i64> {
         let editor = self.editor.take()?;
         let body = editor.textarea.read(cx).value().to_string();
@@ -750,27 +938,33 @@ impl Review {
         }
         let mut drafts = (*self.drafts).clone();
         let result = match editor.target.save(body) {
-            Edit::Insert(mut draft) => {
-                self.store
-                    .insert_draft(&self.reference, &draft)
-                    .inspect(|&id| {
-                        draft.id = id;
-                        drafts.push(draft);
-                    })
-            }
+            Edit::Insert(mut draft) => self.store.insert_draft(&self.reference, &draft).map(|id| {
+                draft.id = id;
+                drafts.push(draft);
+                Some(id)
+            }),
             Edit::Rewrite { draft_id, body } => {
                 self.store.update_draft_body(draft_id, &body).map(|()| {
                     if let Some(draft) = drafts.iter_mut().find(|d| d.id == draft_id) {
                         draft.body = body;
                     }
-                    draft_id
+                    Some(draft_id)
+                })
+            }
+            Edit::RewriteNote { note_id, body } => {
+                self.store.update_note_body(note_id, &body).map(|()| {
+                    let notes = Arc::make_mut(&mut self.notes);
+                    if let Some(note) = notes.iter_mut().find(|n| n.id == note_id) {
+                        note.body = body;
+                    }
+                    None
                 })
             }
         };
         let saved = match result {
             Ok(id) => {
                 self.drafts = Arc::new(drafts);
-                Some(id)
+                id
             }
             Err(error) => {
                 cx.emit(ReviewEvent::Notify(format!(
@@ -782,6 +976,48 @@ impl Review {
         self.focus_diff(window, cx);
         cx.notify();
         saved
+    }
+
+    /// Keeps what's in a new comment's editor as a private note on the same
+    /// lines, and closes it. Nothing is added to the pending review.
+    pub fn save_private_note(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(editor) = &self.editor else {
+            return;
+        };
+        let body = editor.textarea.read(cx).value().to_string();
+        if body.trim().is_empty() {
+            cx.emit(ReviewEvent::Notify("Write something first".into()));
+            return;
+        }
+        let Some(mut note) = editor.target.note(body) else {
+            return;
+        };
+        match self.store.insert_note(&self.reference, &note) {
+            Ok(id) => {
+                note.id = id;
+                Arc::make_mut(&mut self.notes).push(note);
+                self.editor = None;
+            }
+            Err(error) => cx.emit(ReviewEvent::Notify(format!("Couldn't save note: {error}"))),
+        }
+        self.focus_diff(window, cx);
+        cx.notify();
+    }
+
+    pub fn delete_note(&mut self, note_id: i64, window: &mut Window, cx: &mut Context<Self>) {
+        if let Err(error) = self.store.delete_note(&self.reference, note_id) {
+            cx.emit(ReviewEvent::Notify(format!(
+                "Couldn't delete note: {error}"
+            )));
+            return;
+        }
+        Arc::make_mut(&mut self.notes).retain(|n| n.id != note_id);
+        if matches!(&self.editor, Some(editor) if matches!(editor.target, EditorTarget::EditNote { note_id: id } if id == note_id))
+        {
+            self.editor = None;
+        }
+        self.focus_diff(window, cx);
+        cx.notify();
     }
 
     /// Posts what's in the editor right away, without the rest of the
@@ -1047,6 +1283,35 @@ mod tests {
             panic!("expected a new draft");
         };
         assert_eq!(outdated.line, 1);
+    }
+
+    #[test]
+    fn a_new_comment_can_be_kept_as_a_note_on_its_lines() {
+        let target = EditorTarget::New {
+            path: "src/lib.rs".into(),
+            side: Side::Left,
+            start_line: Some(3),
+            line: 5,
+            on: None,
+        };
+        let note = target.note("hmm".into()).unwrap();
+        let at = note.at.unwrap();
+        assert_eq!((at.path.as_str(), at.side), ("src/lib.rs", Side::Left));
+        assert_eq!((at.start_line, at.line), (Some(3), 5));
+        assert_eq!((note.body.as_str(), note.by_agent), ("hmm", false));
+        // A reply or an edit has nowhere of its own to keep a note.
+        assert!(
+            EditorTarget::EditDraft { draft_id: 7 }
+                .note("x".into())
+                .is_none()
+        );
+        assert_eq!(
+            EditorTarget::EditNote { note_id: 7 }.save("better".into()),
+            Edit::RewriteNote {
+                note_id: 7,
+                body: "better".into()
+            }
+        );
     }
 
     #[test]

@@ -26,7 +26,7 @@ use super::peek::{Peek, PeekStack};
 use super::revisions::{RevisionCache, ShownRevision};
 use crate::format::{count, plural};
 use crate::github::Client;
-use crate::model::{ChangedFile, CommitRange, DraftComment, PullRef, Reaction, Side, Thread};
+use crate::model::{ChangedFile, CommitRange, DraftComment, Note, PullRef, Reaction, Side, Thread};
 use crate::session::{
     self, FileSources, Loaded, Revision, RevisionDiff, Shown, ViewedFiles, Visiting,
 };
@@ -63,6 +63,7 @@ pub struct Review {
     pub(super) conversation_jump: Option<usize>,
     pub(super) threads: Arc<Vec<Thread>>,
     pub(super) drafts: Arc<Vec<DraftComment>>,
+    pub(super) notes: Arc<Vec<Note>>,
     pub(super) viewed: ViewedFiles,
     pub(super) editor: Option<CommentEditor>,
     pub(super) busy_threads: Arc<std::collections::HashSet<String>>,
@@ -176,6 +177,7 @@ impl Review {
             conversation_jump: None,
             threads: Arc::default(),
             drafts: Arc::default(),
+            notes: Arc::default(),
             viewed: ViewedFiles::default(),
             editor: None,
             busy_threads: Arc::default(),
@@ -388,6 +390,7 @@ impl Review {
         let first_load = self.loaded.is_none();
         self.threads = Arc::new(loaded.pull.threads.clone());
         self.drafts = Arc::new(loaded.drafts.clone());
+        self.notes = Arc::new(loaded.notes.clone());
         self.viewed = ViewedFiles::new(&loaded.viewed);
         let whats_new = loaded.whats_new();
         let status = if whats_new.is_empty() {

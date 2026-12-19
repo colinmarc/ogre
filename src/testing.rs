@@ -135,6 +135,7 @@ pub fn loaded(pull: PullRequest, visit: Visit) -> Loaded {
         merge_base: "merge-base".into(),
         visit,
         drafts: Vec::new(),
+        notes: Vec::new(),
         viewed: Vec::<ViewedFile>::new(),
     }
 }

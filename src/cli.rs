@@ -7,7 +7,9 @@ use jiff::Timestamp;
 use crate::format::{relative, short_sha, truncate};
 use crate::github::Client;
 use crate::inbox;
-use crate::model::{Commit, CommitRange, DraftComment, PullRef, ReviewVerdict, Side};
+use crate::model::{
+    Commit, CommitRange, DraftComment, Note, NoteLocation, PullRef, ReviewVerdict, Side,
+};
 use crate::session::{self, Loaded, TimelineItem, Visiting};
 use crate::store::Store;
 
@@ -59,6 +61,28 @@ pub enum Command {
         #[arg(short, long, default_value = "")]
         message: String,
     },
+    #[command(
+        about = "Add a private note, or delete one",
+        long_about = "Add a private note to a pull request, or delete one.\n\nNotes stay on this machine and are never sent to GitHub. Without --path the note is about the pull request as a whole."
+    )]
+    Note {
+        pull: String,
+        #[command(flatten)]
+        at: NoteAt,
+        #[arg(short, long, required_unless_present = "delete")]
+        message: Option<String>,
+        #[arg(long, help = "Mark the note as written by an agent rather than by you")]
+        by_agent: bool,
+        #[arg(
+            long,
+            value_name = "ID",
+            help = "Delete the note with this id instead of adding one",
+            conflicts_with_all = ["message", "by_agent", "path"]
+        )]
+        delete: Option<i64>,
+    },
+    #[command(about = "List private notes")]
+    Notes { pull: String },
     #[command(about = "Mark everything in a pull request as seen")]
     Seen { pull: String },
     #[command(about = "Show the config file location, or write a default one")]
@@ -81,6 +105,26 @@ pub struct CommentLocation {
     #[arg(
         long,
         help = "Comment on one commit's diff rather than the whole pull request's (a SHA or the start of one)"
+    )]
+    pub commit: Option<String>,
+}
+
+/// Where a private note goes: on lines of a file, given the way a comment's
+/// are, or on the pull request as a whole when there is no path.
+#[derive(Args, Debug)]
+pub struct NoteAt {
+    #[arg(long, requires = "line")]
+    pub path: Option<String>,
+    #[arg(long, requires = "path")]
+    pub line: Option<u64>,
+    #[arg(long, requires = "line", help = "First line of a multi-line note")]
+    pub start: Option<u64>,
+    #[arg(long, default_value = "right", value_parser = ["left", "right"])]
+    pub side: String,
+    #[arg(
+        long,
+        requires = "line",
+        help = "Note on one commit's diff rather than the whole pull request's (a SHA or the start of one)"
     )]
     pub commit: Option<String>,
 }
@@ -137,6 +181,40 @@ pub fn run(command: Command) -> Result<()> {
             };
             submit(&mut out, &client, &store, &pull.parse()?, verdict, &message)
         }
+        Command::Note {
+            pull,
+            delete: Some(id),
+            ..
+        } => {
+            let reference: PullRef = pull.parse()?;
+            if !store.delete_note(&reference, id)? {
+                bail!("{reference} has no note {id}");
+            }
+            Ok(writeln!(out, "deleted note {id}")?)
+        }
+        Command::Note {
+            pull,
+            at,
+            message,
+            by_agent,
+            delete: None,
+        } => {
+            let reference = pull.parse()?;
+            let body = message.unwrap_or_default();
+            if body.trim().is_empty() {
+                bail!("the note is empty");
+            }
+            let on = match &at.commit {
+                Some(sha) => {
+                    let loaded = session::load(&client, &store, &reference, Visiting::Peek)?;
+                    Some(commit_range(&loaded.pull.commits, sha)?)
+                }
+                None => None,
+            };
+            let id = store.insert_note(&reference, &at.note(body, by_agent, on))?;
+            Ok(writeln!(out, "added private note {id}")?)
+        }
+        Command::Notes { pull } => print_notes(&mut out, &store.notes(&pull.parse()?)?),
         Command::Seen { pull } => {
             let reference: PullRef = pull.parse()?;
             let loaded = session::load(&client, &store, &reference, Visiting::Peek)?;
@@ -250,6 +328,37 @@ fn print_drafts(out: &mut impl Write, drafts: &[DraftComment]) -> Result<()> {
     Ok(())
 }
 
+fn print_notes(out: &mut impl Write, notes: &[Note]) -> Result<()> {
+    for note in notes {
+        let location = match &note.at {
+            Some(at) => format!(
+                "{}:{}{} ({:?}{})",
+                at.path,
+                at.start_line.map(|s| format!("{s}-")).unwrap_or_default(),
+                at.line,
+                at.side,
+                at.on
+                    .as_ref()
+                    .map(|on| format!(" of {}", short_sha(&on.to)))
+                    .unwrap_or_default(),
+            ),
+            None => "pull request".to_string(),
+        };
+        writeln!(
+            out,
+            "[{}] {location} by {}, {}\n    {}",
+            note.id,
+            note.author(),
+            match relative(note.created_at).as_str() {
+                "now" => "just now".to_string(),
+                ago => format!("{ago} ago"),
+            },
+            note.body.replace('\n', "\n    ")
+        )?;
+    }
+    Ok(())
+}
+
 fn submit(
     out: &mut impl Write,
     client: &Client,
@@ -284,6 +393,29 @@ impl CommentLocation {
             reply_to: None,
             created_at: Timestamp::now(),
             on,
+        }
+    }
+}
+
+impl NoteAt {
+    fn note(self, body: String, by_agent: bool, on: Option<CommitRange>) -> Note {
+        let side = if self.side == "left" {
+            Side::Left
+        } else {
+            Side::Right
+        };
+        Note {
+            id: 0,
+            at: self.path.zip(self.line).map(|(path, line)| NoteLocation {
+                path,
+                side,
+                start_line: self.start,
+                line,
+                on,
+            }),
+            body,
+            by_agent,
+            created_at: Timestamp::now(),
         }
     }
 }
@@ -346,6 +478,13 @@ fn print_show(out: &mut impl Write, loaded: &Loaded) -> Result<()> {
             out,
             "{} pending comment(s) in your draft review",
             loaded.drafts.len()
+        )?;
+    }
+    if !loaded.notes.is_empty() {
+        writeln!(
+            out,
+            "{} private note(s), listed by `ogre notes`",
+            loaded.notes.len()
         )?;
     }
     writeln!(out, "\nTimeline")?;
@@ -592,6 +731,70 @@ mod tests {
         assert_eq!(
             String::from_utf8(out).unwrap(),
             "[4] a.rs:7-9 (Right)\n    one\n    two\n[5] a.rs:9 (Left of abcdef0)\n    three\n"
+        );
+    }
+
+    #[test]
+    fn note_arguments_parse() {
+        let parse =
+            |args: &[&str]| Cli::try_parse_from([&["ogre", "note", "o/r#1"], args].concat());
+        match parse(&["-m", "hi", "--by-agent"]).unwrap().command {
+            Some(Command::Note {
+                at,
+                message,
+                by_agent,
+                delete,
+                ..
+            }) => {
+                assert_eq!(
+                    (message.as_deref(), by_agent, delete),
+                    (Some("hi"), true, None)
+                );
+                assert_eq!(at.note("hi".into(), true, None).at, None);
+            }
+            other => panic!("unexpected {other:?}"),
+        }
+        match parse(&["--delete", "4"]).unwrap().command {
+            Some(Command::Note { delete, .. }) => assert_eq!(delete, Some(4)),
+            other => panic!("unexpected {other:?}"),
+        }
+        assert!(parse(&["-m", "x", "--path", "a.rs", "--line", "3", "--start", "1"]).is_ok());
+        for args in [
+            &[][..],
+            &["-m", "x", "--path", "a.rs"],
+            &["-m", "x", "--line", "3"],
+            &["-m", "x", "--commit", "abc"],
+            &["-m", "x", "--delete", "4"],
+            &["--delete", "4", "--by-agent"],
+        ] {
+            assert!(parse(args).is_err(), "{args:?}");
+        }
+    }
+
+    #[test]
+    fn notes_are_listed_with_where_and_who() {
+        let at = |path: Option<&str>, side: &str, start| NoteAt {
+            path: path.map(str::to_string),
+            line: path.map(|_| 9),
+            start,
+            side: side.into(),
+            commit: None,
+        };
+        let on = commit_range(&[commit("abcdef0123", Some("parent"), 1)], "abc").unwrap();
+        let mut mine = at(Some("a.rs"), "left", Some(7)).note("one\ntwo".into(), false, Some(on));
+        mine.id = 1;
+        let location = mine.at.as_ref().unwrap();
+        assert_eq!(
+            (location.side, location.start_line, location.line),
+            (Side::Left, Some(7), 9)
+        );
+        let mut agents = at(None, "right", None).note("three".into(), true, None);
+        agents.id = 2;
+        let mut out = Vec::new();
+        print_notes(&mut out, &[mine, agents]).unwrap();
+        assert_eq!(
+            String::from_utf8(out).unwrap(),
+            "[1] a.rs:7-9 (Left of abcdef0) by you, just now\n    one\n    two\n[2] pull request by agent, just now\n    three\n"
         );
     }
 
