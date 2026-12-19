@@ -9,6 +9,7 @@ mod inbox;
 mod lsp;
 mod model;
 mod session;
+mod shell_env;
 mod store;
 #[cfg(test)]
 mod testing;
@@ -21,7 +22,11 @@ fn main() {
     let cli = cli::Cli::parse();
     let result = match cli.command {
         Some(command) => cli::run(command),
-        None => launch(cli.pull.as_deref()),
+        None => {
+            // SAFETY: nothing has started a thread yet.
+            unsafe { shell_env::inherit() };
+            launch(cli.pull.as_deref())
+        }
     };
     if let Err(error) = result {
         eprintln!("error: {error:#}");
