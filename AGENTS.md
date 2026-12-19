@@ -25,6 +25,11 @@ export OGRE_DATA_DIR=/tmp/ogre-data OGRE_CACHE_DIR=/tmp/ogre-cache
 export GPUI_KIT_DRIVER_SIZE=1200x800   # fixed window size, in logical pixels
 ```
 
+A driven window never appears on screen: it renders, takes input and can be
+captured as usual, but it stays out of the way of whatever the user is doing.
+Screenshots are the only way to see it. To watch it live instead, launch with
+`GPUI_KIT_DRIVER_FOREGROUND=1`, which shows the window and lets it take focus.
+
 The app still needs a GitHub token (`OGRE_GITHUB_TOKEN`, `GITHUB_TOKEN`,
 `GH_TOKEN`, or `gh auth token`) and talks to the real GitHub API.
 
@@ -71,7 +76,7 @@ with `#` are comments.
 | `resize <w> <h>` / `appearance light\|dark` | |
 | `record start <path.mp4\|gif> [fps=N]` / `record stop` | Needs `ffmpeg` on `PATH`. |
 | `windows` / `target <id\|title>` | Ogre has a single window, so rarely needed. |
-| `foreground on\|off` | Let the window become active. |
+| `foreground on\|off` | Let the app become active. Does not show a window launched hidden. |
 | `quit` | |
 
 A **target** is either `x y` in window-local logical pixels, or a **selector**:

@@ -316,6 +316,20 @@ pub struct Settings {
 
 impl gpui_kit::Global for Settings {}
 
+/// Whether the driver is running the app in the background, where the window
+/// should stay off screen: it still renders, takes driver input and can be
+/// captured, but never covers what the user is working in. Setting
+/// `GPUI_KIT_DRIVER_FOREGROUND` shows it as usual.
+fn driven_offscreen() -> bool {
+    let var = |name| std::env::var(name).unwrap_or_default();
+    cfg!(all(feature = "driver", debug_assertions))
+        && !var("GPUI_KIT_DRIVER").trim().is_empty()
+        && !matches!(
+            var("GPUI_KIT_DRIVER_FOREGROUND").trim(),
+            "1" | "true" | "yes" | "on"
+        )
+}
+
 pub fn run(client: Client, store: Store, config: crate::config::Config, initial: Option<PullRef>) {
     gpui_kit::application().with_assets(Assets).run(move |cx| {
         gpui_kit::init(cx);
@@ -337,6 +351,7 @@ pub fn run(client: Client, store: Store, config: crate::config::Config, initial:
             window_bounds: Some(WindowBounds::centered(None, size(px(1500.), px(940.)), cx)),
             window_min_size: Some(size(px(960.), px(600.))),
             app_id: Some("dev.colinmarc.ogre".into()),
+            show: !driven_offscreen(),
             ..TitleBar::window_options()
         };
         gpui_kit::open_window(options, cx, move |window, cx| {
