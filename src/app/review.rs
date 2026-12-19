@@ -26,7 +26,7 @@ use super::peek::{Peek, PeekStack};
 use super::revisions::{RevisionCache, ShownRevision};
 use crate::format::{count, plural};
 use crate::github::Client;
-use crate::model::{ChangedFile, CommitRange, DraftComment, PullRef, Side, Thread};
+use crate::model::{ChangedFile, CommitRange, DraftComment, PullRef, Reaction, Side, Thread};
 use crate::session::{
     self, FileSources, Loaded, Revision, RevisionDiff, Shown, ViewedFiles, Visiting,
 };
@@ -66,6 +66,8 @@ pub struct Review {
     pub(super) viewed: ViewedFiles,
     pub(super) editor: Option<CommentEditor>,
     pub(super) busy_threads: Arc<std::collections::HashSet<String>>,
+    /// Reactions on their way to GitHub, by comment.
+    pub(super) busy_reactions: HashSet<(String, Reaction)>,
     /// Pending comments on their way to GitHub on their own.
     pub(super) posting_drafts: Arc<std::collections::HashSet<i64>>,
     pub(super) selected_file: Option<SharedString>,
@@ -177,6 +179,7 @@ impl Review {
             viewed: ViewedFiles::default(),
             editor: None,
             busy_threads: Arc::default(),
+            busy_reactions: HashSet::new(),
             posting_drafts: Arc::default(),
             selected_file: None,
             hovered_line: None,

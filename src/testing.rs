@@ -55,6 +55,7 @@ pub fn comment(author: &str, seconds: i64) -> Comment {
         created_at: at(seconds),
         url: String::new(),
         diff_hunk: None,
+        reactions: Vec::new(),
     }
 }
 

@@ -221,6 +221,110 @@ pub struct Comment {
     pub created_at: Timestamp,
     pub url: String,
     pub diff_hunk: Option<String>,
+    /// The reactions people have left, in GitHub's order. None has a count
+    /// of zero.
+    #[serde(default)]
+    pub reactions: Vec<ReactionCount>,
+}
+
+impl Comment {
+    /// Whether the viewer has left `reaction` here.
+    pub fn reacted(&self, reaction: Reaction) -> bool {
+        self.reactions
+            .iter()
+            .any(|r| r.reaction == reaction && r.mine)
+    }
+
+    /// Records that the viewer left `reaction`, or took it back. Doing
+    /// either twice changes nothing the second time.
+    pub fn set_reaction(&mut self, reaction: Reaction, on: bool) {
+        match self.reactions.iter_mut().find(|r| r.reaction == reaction) {
+            Some(existing) if existing.mine == on => {}
+            Some(existing) if on => {
+                existing.mine = true;
+                existing.count += 1;
+            }
+            Some(existing) => {
+                existing.mine = false;
+                existing.count = existing.count.saturating_sub(1);
+            }
+            None if on => {
+                self.reactions.push(ReactionCount {
+                    reaction,
+                    count: 1,
+                    mine: true,
+                });
+                self.reactions.sort_by_key(|r| r.reaction);
+            }
+            None => {}
+        }
+        self.reactions.retain(|r| r.count > 0);
+    }
+}
+
+/// The reactions GitHub has, in the order it shows them.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+pub enum Reaction {
+    ThumbsUp,
+    ThumbsDown,
+    Laugh,
+    Hooray,
+    Confused,
+    Heart,
+    Rocket,
+    Eyes,
+}
+
+impl Reaction {
+    pub const ALL: [Reaction; 8] = [
+        Reaction::ThumbsUp,
+        Reaction::ThumbsDown,
+        Reaction::Laugh,
+        Reaction::Hooray,
+        Reaction::Confused,
+        Reaction::Heart,
+        Reaction::Rocket,
+        Reaction::Eyes,
+    ];
+
+    /// What to call it in the interface.
+    pub fn name(self) -> &'static str {
+        match self {
+            Reaction::ThumbsUp => "Thumbs up",
+            Reaction::ThumbsDown => "Thumbs down",
+            Reaction::Laugh => "Laugh",
+            Reaction::Hooray => "Hooray",
+            Reaction::Confused => "Confused",
+            Reaction::Heart => "Heart",
+            Reaction::Rocket => "Rocket",
+            Reaction::Eyes => "Eyes",
+        }
+    }
+
+    pub fn api_name(self) -> &'static str {
+        match self {
+            Reaction::ThumbsUp => "THUMBS_UP",
+            Reaction::ThumbsDown => "THUMBS_DOWN",
+            Reaction::Laugh => "LAUGH",
+            Reaction::Hooray => "HOORAY",
+            Reaction::Confused => "CONFUSED",
+            Reaction::Heart => "HEART",
+            Reaction::Rocket => "ROCKET",
+            Reaction::Eyes => "EYES",
+        }
+    }
+
+    pub fn from_api_name(name: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|r| r.api_name() == name)
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReactionCount {
+    pub reaction: Reaction,
+    pub count: u64,
+    /// Whether the viewer is one of those who left it.
+    pub mine: bool,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -396,6 +500,46 @@ mod tests {
         assert_eq!(ReviewVerdict::Comment.api_event(), "COMMENT");
         assert_eq!(ReviewVerdict::RequestChanges.api_event(), "REQUEST_CHANGES");
         assert_eq!(ReviewVerdict::default(), ReviewVerdict::Comment);
+    }
+
+    #[test]
+    fn reactions_are_set_and_taken_back() {
+        let mut comment = crate::testing::comment("bob", 1);
+        comment.reactions = vec![ReactionCount {
+            reaction: Reaction::Heart,
+            count: 2,
+            mine: false,
+        }];
+        let counts = |comment: &Comment| -> Vec<(Reaction, u64, bool)> {
+            comment
+                .reactions
+                .iter()
+                .map(|r| (r.reaction, r.count, r.mine))
+                .collect()
+        };
+
+        comment.set_reaction(Reaction::Heart, true);
+        comment.set_reaction(Reaction::Heart, true);
+        comment.set_reaction(Reaction::ThumbsUp, true);
+        assert!(comment.reacted(Reaction::Heart));
+        assert_eq!(
+            counts(&comment),
+            [(Reaction::ThumbsUp, 1, true), (Reaction::Heart, 3, true)]
+        );
+
+        comment.set_reaction(Reaction::ThumbsUp, false);
+        comment.set_reaction(Reaction::Heart, false);
+        comment.set_reaction(Reaction::Eyes, false);
+        assert!(!comment.reacted(Reaction::Heart));
+        assert_eq!(counts(&comment), [(Reaction::Heart, 2, false)]);
+    }
+
+    #[test]
+    fn reactions_round_trip_their_api_names() {
+        for reaction in Reaction::ALL {
+            assert_eq!(Reaction::from_api_name(reaction.api_name()), Some(reaction));
+        }
+        assert_eq!(Reaction::from_api_name("SHRUG"), None);
     }
 
     #[test]

@@ -10,6 +10,7 @@ use gpui_kit::{
 use jiff::Timestamp;
 
 use super::comments::avatar;
+use super::reactions::{reaction_picker, reaction_pills};
 use super::review::{Review, diff_side};
 use crate::format::{first_line, plural, relative, short_sha, split_path, truncate};
 use crate::model::{Comment, Commit, ForcePush, Review as PullReview, ReviewState, Thread};
@@ -475,6 +476,7 @@ impl Review {
             Event::Comment(c) => {
                 let comment_id = c.id;
                 let expanded = self.expanded_activity.contains(&comment_id);
+                let review = cx.entity().downgrade();
                 row(id, false, fresh, cx)
                     .child(event_icon(
                         Icon::new(gpui_kit::assets::IconName::MessageSquare),
@@ -492,8 +494,10 @@ impl Review {
                                 &c.body,
                                 expanded,
                                 cx,
-                            )),
+                            ))
+                            .children(reaction_pills(&review, c, cx)),
                     )
+                    .child(reaction_picker(&review, c, cx))
                     .on_click(
                         cx.listener(move |this, _, _, cx| this.toggle_activity(comment_id, cx)),
                     )

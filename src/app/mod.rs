@@ -11,6 +11,7 @@ mod lsp_view;
 mod menus;
 mod palette;
 mod peek;
+mod reactions;
 mod review;
 mod revisions;
 mod search;
@@ -163,6 +164,15 @@ gpui_kit::assets::icon_assets!(
         Layers,
         ListChecks,
         BookOpen,
+        FaceSlightlySmilingPlus,
+        ThumbsUp,
+        ThumbsDown,
+        FaceGrinning,
+        PartyPopper,
+        FaceSlightlyFrowning,
+        Heart,
+        Rocket,
+        Eye,
     ]
 );
 

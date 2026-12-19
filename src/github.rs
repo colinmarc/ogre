@@ -8,7 +8,8 @@ use serde_json::{Value, json};
 
 use crate::model::{
     ChangedFile, Comment, Commit, DraftComment, FileStatus, ForcePush, Label, PullRef, PullRequest,
-    PullState, PullSummary, Review, ReviewDecision, ReviewState, ReviewVerdict, Side, Thread,
+    PullState, PullSummary, Reaction, ReactionCount, Review, ReviewDecision, ReviewState,
+    ReviewVerdict, Side, Thread,
 };
 
 const API: &str = "https://api.github.com";
@@ -340,6 +341,20 @@ impl Client {
         self.graphql(mutation, json!({ "thread": thread_node_id }))?;
         Ok(())
     }
+
+    /// Leaves the viewer's reaction on a comment, or takes it back.
+    pub fn set_reaction(&self, subject_node_id: &str, reaction: Reaction, on: bool) -> Result<()> {
+        let mutation = if on {
+            r#"mutation($subject: ID!, $content: ReactionContent!) { addReaction(input: {subjectId: $subject, content: $content}) { subject { id } } }"#
+        } else {
+            r#"mutation($subject: ID!, $content: ReactionContent!) { removeReaction(input: {subjectId: $subject, content: $content}) { subject { id } } }"#
+        };
+        self.graphql(
+            mutation,
+            json!({ "subject": subject_node_id, "content": reaction.api_name() }),
+        )?;
+        Ok(())
+    }
 }
 
 fn expand(query: &str) -> String {
@@ -615,7 +630,28 @@ fn parse_comment(node: &Value) -> Result<Comment> {
         created_at: timestamp_at(node, "/createdAt")?,
         url: str_at(node, "/url").to_string(),
         diff_hunk: node["diffHunk"].as_str().map(str::to_string),
+        reactions: parse_reactions(node),
     })
+}
+
+/// Reads the reactions someone has left. GitHub lists every kind, used or
+/// not; kinds this doesn't know are skipped.
+fn parse_reactions(node: &Value) -> Vec<ReactionCount> {
+    let mut reactions: Vec<ReactionCount> = array_at(node, "/reactionGroups")
+        .iter()
+        .filter_map(|group| {
+            Some(ReactionCount {
+                reaction: Reaction::from_api_name(str_at(group, "/content"))?,
+                count: group
+                    .pointer("/reactors/totalCount")
+                    .and_then(Value::as_u64)
+                    .filter(|&count| count > 0)?,
+                mine: group["viewerHasReacted"].as_bool().unwrap_or(false),
+            })
+        })
+        .collect();
+    reactions.sort_by_key(|r| r.reaction);
+    reactions
 }
 
 /// Reads the tail of a pull request's timeline: when someone other than
@@ -729,6 +765,7 @@ query($query: String!) {
 const COMMENT_FIELDS: &str = r#"
   id databaseId body createdAt url
   author { login avatarUrl }
+  reactionGroups { content viewerHasReacted reactors { totalCount } }
 "#;
 
 const PULL_QUERY: &str = r#"
@@ -996,6 +1033,7 @@ mod tests {
         assert_eq!(comment.node_id, "C_1");
         assert_eq!(comment.author, "alice");
         assert_eq!(comment.diff_hunk.as_deref(), Some("@@ -1 +1 @@"));
+        assert!(comment.reactions.is_empty());
 
         let deleted_author = parse_comment(&json!({
             "createdAt": "2024-05-01T10:00:00Z",
@@ -1005,6 +1043,36 @@ mod tests {
         assert_eq!(deleted_author.author_avatar, None);
         assert_eq!(deleted_author.diff_hunk, None);
         assert!(parse_comment(&json!({ "body": "no date" })).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn reactions_are_read_without_the_unused_and_the_unknown() -> Result<()> {
+        let group = |content: &str, count: u64, mine: bool| json!({ "content": content, "viewerHasReacted": mine, "reactors": { "totalCount": count } });
+        let comment = parse_comment(&json!({
+            "createdAt": "2024-05-01T10:00:00Z",
+            "reactionGroups": [
+                group("EYES", 1, true),
+                group("THUMBS_UP", 3, false),
+                group("HEART", 0, false),
+                group("SHRUG", 2, false),
+            ],
+        }))?;
+        assert_eq!(
+            comment.reactions,
+            [
+                ReactionCount {
+                    reaction: Reaction::ThumbsUp,
+                    count: 3,
+                    mine: false
+                },
+                ReactionCount {
+                    reaction: Reaction::Eyes,
+                    count: 1,
+                    mine: true
+                },
+            ]
+        );
         Ok(())
     }
 

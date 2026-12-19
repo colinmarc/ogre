@@ -19,9 +19,10 @@ use gpui_kit::{
 };
 use jiff::Timestamp;
 
+use super::reactions::{reaction_picker, reaction_pills};
 use super::review::{Review, ReviewEvent, diff_side};
 use crate::format::{absolute, relative};
-use crate::model::{CommitRange, DraftComment, Side, Thread};
+use crate::model::{Comment, CommitRange, DraftComment, Side, Thread};
 use crate::session::Shown;
 
 #[derive(Clone, Debug)]
@@ -367,6 +368,7 @@ impl AnnotationModel {
                     is_new,
                     ix > 0,
                     None,
+                    Some(comment),
                     window,
                     cx,
                 )
@@ -443,6 +445,8 @@ impl AnnotationModel {
         is_new: bool,
         divider: bool,
         badge: Option<&'static str>,
+        // The comment as GitHub has it, which a pending one isn't yet.
+        posted: Option<&Comment>,
         _window: &mut Window,
         cx: &mut App,
     ) -> AnyElement {
@@ -501,6 +505,13 @@ impl AnnotationModel {
                                         .font_medium()
                                         .child(badge),
                                 )
+                            })
+                            .when_some(posted, |this, comment| {
+                                this.child(div().flex_1()).child(reaction_picker(
+                                    &self.review,
+                                    comment,
+                                    cx,
+                                ))
                             }),
                     )
                     .child(
@@ -511,7 +522,8 @@ impl AnnotationModel {
                             )
                             .selectable(true),
                         ),
-                    ),
+                    )
+                    .children(posted.and_then(|comment| reaction_pills(&self.review, comment, cx))),
             )
             .into_any_element()
     }
@@ -555,6 +567,7 @@ impl AnnotationModel {
                 false,
                 false,
                 Some("pending"),
+                None,
                 window,
                 cx,
             ))
