@@ -200,13 +200,22 @@ impl Review {
     }
 
     pub(super) fn show_full_diff(&mut self, cx: &mut Context<Self>) {
+        self.show_full_diff_at(None, cx);
+    }
+
+    /// Goes back to the full diff, scrolled to `anchor` if it has that line.
+    pub(super) fn show_full_diff_at(
+        &mut self,
+        anchor: Option<gpui_kit::component::diff::DiffLinePosition>,
+        cx: &mut Context<Self>,
+    ) {
         self.shown = None;
         let patch = if self.full_context {
             session::full_patch(self.pull_files(), &self.sources)
         } else {
             crate::diffgen::patch_from_github(self.pull_files())
         };
-        self.replace_diff(&patch, None, cx);
+        self.replace_diff(&patch, anchor, cx);
     }
 
     pub fn step_commit(&mut self, direction: isize, window: &mut Window, cx: &mut Context<Self>) {

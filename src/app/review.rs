@@ -371,10 +371,10 @@ impl Review {
         let whats_new = loaded.whats_new();
         let status = if whats_new.is_empty() {
             match whats_new.since {
-                Some(since) => format!(
-                    "Nothing new since your last visit {} ago",
-                    crate::format::relative(since)
-                ),
+                Some(since) => match crate::format::relative(since).as_str() {
+                    "now" => "Nothing new since your last visit just now".to_string(),
+                    ago => format!("Nothing new since your last visit {ago} ago"),
+                },
                 None => "First visit".to_string(),
             }
         } else {
@@ -964,7 +964,10 @@ impl Review {
                 self.since = None;
                 self.since_loading = false;
                 if matches!(self.revision(), Some(Revision::SinceLastVisit { .. })) {
-                    self.show_full_diff(cx);
+                    // That diff ends at the head too, so the line at the
+                    // top of it is the place to stay in the full one.
+                    let anchor = self.diff.read(cx).top_visible_line(DiffSide::Modified);
+                    self.show_full_diff_at(anchor, cx);
                 }
                 self.reload(Visiting::Continue(visit), cx);
             }
