@@ -146,6 +146,7 @@ pub struct AnnotationModel {
     viewer_avatar: Option<String>,
     since: Option<Timestamp>,
     busy: Arc<HashSet<String>>,
+    posting: Arc<HashSet<i64>>,
     submitting: bool,
     shown: Option<Shown>,
 }
@@ -183,6 +184,7 @@ impl AnnotationModel {
                 .as_ref()
                 .and_then(|loaded| loaded.visit.previous_opened_at),
             busy: review.busy_threads.clone(),
+            posting: review.posting_drafts.clone(),
             submitting: review.submitting,
             shown: review.shown_commits(),
         })
@@ -534,8 +536,11 @@ impl AnnotationModel {
         }
         let review = self.review.clone();
         let delete_review = self.review.clone();
+        let submit_review = self.review.clone();
         let draft_id = draft.id;
         let body = draft.body.clone();
+        let posting = self.posting.contains(&draft_id);
+        let locked = posting || self.submitting;
         v_flex()
             .w_full()
             .when(in_thread, |this| {
@@ -564,7 +569,7 @@ impl AnnotationModel {
                             .xsmall()
                             .icon(gpui_kit::assets::IconName::Pencil)
                             .label("Edit")
-                            .disabled(self.submitting)
+                            .disabled(locked)
                             .on_click(move |_, window, cx| {
                                 let _ = review.update(cx, |this, cx| {
                                     this.open_editor(
@@ -582,10 +587,23 @@ impl AnnotationModel {
                             .xsmall()
                             .icon(gpui_kit::assets::IconName::Trash)
                             .label("Delete")
-                            .disabled(self.submitting)
+                            .disabled(locked)
                             .on_click(move |_, window, cx| {
                                 let _ = delete_review
                                     .update(cx, |this, cx| this.delete_draft(draft_id, window, cx));
+                            }),
+                    )
+                    .child(
+                        Button::new(SharedString::from(format!("submit-draft-{draft_id}")))
+                            .ghost()
+                            .xsmall()
+                            .icon(gpui_kit::assets::IconName::Send)
+                            .label("Submit now")
+                            .loading(posting)
+                            .disabled(locked)
+                            .on_click(move |_, _, cx| {
+                                let _ = submit_review
+                                    .update(cx, |this, cx| this.submit_draft(draft_id, cx));
                             }),
                     ),
             )
@@ -603,6 +621,7 @@ impl AnnotationModel {
         };
         let review = self.review.clone();
         let cancel_review = self.review.clone();
+        let submit_review = self.review.clone();
         let title = match target {
             EditorTarget::New {
                 start_line: Some(start),
@@ -657,6 +676,17 @@ impl AnnotationModel {
                             }),
                     )
                     .child(
+                        Button::new("submit-comment-now")
+                            .outline()
+                            .xsmall()
+                            .label("Submit now")
+                            .disabled(self.submitting)
+                            .on_click(move |_, window, cx| {
+                                let _ = submit_review
+                                    .update(cx, |this, cx| this.submit_comment_now(window, cx));
+                            }),
+                    )
+                    .child(
                         Button::new("cancel-comment")
                             .ghost()
                             .xsmall()
@@ -666,13 +696,6 @@ impl AnnotationModel {
                                 let _ = cancel_review
                                     .update(cx, |this, cx| this.cancel_comment(window, cx));
                             }),
-                    )
-                    .child(div().flex_1())
-                    .child(
-                        div()
-                            .text_xs()
-                            .text_color(cx.theme().muted_foreground)
-                            .child("Pending until you submit the review"),
                     ),
             )
             .into_any_element()
@@ -681,37 +704,97 @@ impl AnnotationModel {
 
 impl Review {
     pub fn save_comment(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(editor) = self.editor.take() else {
-            return;
-        };
+        self.save_editor(window, cx);
+    }
+
+    /// Saves what's in the editor as a pending comment and closes it,
+    /// returning the comment's id. An empty editor stays open.
+    fn save_editor(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Option<i64> {
+        let editor = self.editor.take()?;
         let body = editor.textarea.read(cx).value().to_string();
         if body.trim().is_empty() {
             self.editor = Some(editor);
             cx.emit(ReviewEvent::Notify("Write something first".into()));
-            return;
+            return None;
         }
         let mut drafts = (*self.drafts).clone();
         let result = match editor.target.save(body) {
-            Edit::Insert(mut draft) => self.store.insert_draft(&self.reference, &draft).map(|id| {
-                draft.id = id;
-                drafts.push(draft);
-            }),
+            Edit::Insert(mut draft) => {
+                self.store
+                    .insert_draft(&self.reference, &draft)
+                    .inspect(|&id| {
+                        draft.id = id;
+                        drafts.push(draft);
+                    })
+            }
             Edit::Rewrite { draft_id, body } => {
                 self.store.update_draft_body(draft_id, &body).map(|()| {
                     if let Some(draft) = drafts.iter_mut().find(|d| d.id == draft_id) {
                         draft.body = body;
                     }
+                    draft_id
                 })
             }
         };
-        match result {
-            Ok(()) => self.drafts = Arc::new(drafts),
-            Err(error) => cx.emit(ReviewEvent::Notify(format!(
-                "Couldn't save comment: {error}"
-            ))),
-        }
+        let saved = match result {
+            Ok(id) => {
+                self.drafts = Arc::new(drafts);
+                Some(id)
+            }
+            Err(error) => {
+                cx.emit(ReviewEvent::Notify(format!(
+                    "Couldn't save comment: {error}"
+                )));
+                None
+            }
+        };
         self.focus_diff(window, cx);
         cx.notify();
+        saved
+    }
+
+    /// Posts what's in the editor right away, without the rest of the
+    /// pending review. It is saved as a pending comment first, so it is
+    /// still there if GitHub turns it down.
+    pub fn submit_comment_now(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(draft_id) = self.save_editor(window, cx) {
+            self.submit_draft(draft_id, cx);
+        }
+    }
+
+    /// Posts one pending comment right away, leaving the others pending.
+    pub fn submit_draft(&mut self, draft_id: i64, cx: &mut Context<Self>) {
+        let Some(loaded) = self.loaded.clone() else {
+            return;
+        };
+        if self.submitting || self.posting_drafts.contains(&draft_id) {
+            return;
+        }
+        let Some(draft) = self.drafts.iter().find(|d| d.id == draft_id).cloned() else {
+            return;
+        };
+        Arc::make_mut(&mut self.posting_drafts).insert(draft_id);
+        cx.notify();
+        let client = self.client.clone();
+        let store = self.store.clone();
+        self.in_background(
+            cx,
+            move || crate::session::submit_comment(&client, &store, &loaded, &draft),
+            move |this, result, cx| {
+                Arc::make_mut(&mut this.posting_drafts).remove(&draft_id);
+                match result {
+                    Ok(_) => {
+                        Arc::make_mut(&mut this.drafts).retain(|d| d.id != draft_id);
+                        cx.emit(ReviewEvent::Notify("Comment posted".into()));
+                        this.refresh(cx);
+                    }
+                    Err(error) => cx.emit(ReviewEvent::Notify(format!(
+                        "Couldn't post comment: {error:#}"
+                    ))),
+                }
+            },
+        )
+        .detach();
     }
 
     pub fn delete_draft(&mut self, draft_id: i64, window: &mut Window, cx: &mut Context<Self>) {

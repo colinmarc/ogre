@@ -451,6 +451,37 @@ pub fn submit_review(
     body: &str,
     drafts: &[DraftComment],
 ) -> Result<u64> {
+    let id = post_review(client, loaded, verdict, body, drafts)?;
+    store.clear_drafts(&loaded.pull.reference)?;
+    Ok(id)
+}
+
+/// Posts one pending comment right away, as a review of its own with nothing
+/// else in it. The rest of the pending review stays as it is.
+pub fn submit_comment(
+    client: &Client,
+    store: &Store,
+    loaded: &Loaded,
+    draft: &DraftComment,
+) -> Result<u64> {
+    let id = post_review(
+        client,
+        loaded,
+        ReviewVerdict::Comment,
+        "",
+        std::slice::from_ref(draft),
+    )?;
+    store.delete_draft(draft.id)?;
+    Ok(id)
+}
+
+fn post_review(
+    client: &Client,
+    loaded: &Loaded,
+    verdict: ReviewVerdict,
+    body: &str,
+    drafts: &[DraftComment],
+) -> Result<u64> {
     let pull = &loaded.pull;
     let slug = pull.reference.repo_slug();
     let (on_commits, on_whole): (Vec<_>, Vec<_>) = drafts
@@ -469,16 +500,14 @@ pub fn submit_review(
         }
         comments.push(commit_comment(commit, &placed, &patches)?);
     }
-    let id = client.submit_review(
+    client.submit_review(
         &pull.reference,
         &pull.head_sha,
         verdict,
         body,
         &on_whole,
         &comments,
-    )?;
-    store.clear_drafts(&pull.reference)?;
-    Ok(id)
+    )
 }
 
 /// Finds a placed comment's line in GitHub's diff up to its commit.

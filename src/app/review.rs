@@ -66,6 +66,8 @@ pub struct Review {
     pub(super) viewed: ViewedFiles,
     pub(super) editor: Option<CommentEditor>,
     pub(super) busy_threads: Arc<std::collections::HashSet<String>>,
+    /// Pending comments on their way to GitHub on their own.
+    pub(super) posting_drafts: Arc<std::collections::HashSet<i64>>,
     pub(super) selected_file: Option<SharedString>,
     pub(super) hovered_line: Option<DiffLinePosition>,
     pub(super) files_focus: FocusHandle,
@@ -175,6 +177,7 @@ impl Review {
             viewed: ViewedFiles::default(),
             editor: None,
             busy_threads: Arc::default(),
+            posting_drafts: Arc::default(),
             selected_file: None,
             hovered_line: None,
             files_focus,

@@ -306,6 +306,12 @@ impl Review {
             }
             return;
         }
+        if !self.posting_drafts.is_empty() {
+            cx.emit(ReviewEvent::Notify(
+                "A comment is still being posted".into(),
+            ));
+            return;
+        }
         if self.editor.is_some() {
             self.save_comment(window, cx);
         }
