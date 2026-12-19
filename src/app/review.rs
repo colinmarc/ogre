@@ -5,11 +5,12 @@ use gpui_kit::component::{
     ActiveTheme as _, Icon, IconName, Sizable as _, StyledExt as _, WindowExt as _,
     button::{Button, ButtonVariants as _},
     diff::{
-        Diff, DiffChangeIndicator, DiffEvent, DiffFile, DiffHoverHighlight, DiffHunkSeparator,
-        DiffInlineUnit, DiffLinePosition, DiffLineRange, DiffMode, DiffSide, DiffState,
+        Diff, DiffAnnotation, DiffChangeIndicator, DiffEvent, DiffFile, DiffHoverHighlight,
+        DiffHunkSeparator, DiffInlineUnit, DiffLinePosition, DiffLineRange, DiffMode, DiffSide,
+        DiffState,
     },
     h_flex,
-    resizable::{h_resizable, resizable_panel, v_resizable},
+    resizable::{resizable_panel, v_resizable},
     v_flex,
 };
 use gpui_kit::{
@@ -92,8 +93,10 @@ pub struct Review {
     pub(super) base_files: Vec<DiffFile>,
     /// Highlighting languages the user picked, by path.
     pub(super) language_overrides: HashMap<String, SharedString>,
-    /// The file shown in the Markdown preview pane.
-    pub(super) markdown_preview: Option<SharedString>,
+    /// Markdown files shown rendered in place of their code. A previewed
+    /// file is collapsed in the diff, with the rendered text beneath its
+    /// header; expanding it ends the preview.
+    pub(super) markdown_previews: HashSet<SharedString>,
     _load_task: Task<()>,
     _sources_task: Task<()>,
     _subscriptions: Vec<Subscription>,
@@ -202,7 +205,7 @@ impl Review {
             submit_subscription: None,
             base_files: Vec::new(),
             language_overrides: HashMap::new(),
-            markdown_preview: None,
+            markdown_previews: HashSet::new(),
             _load_task: Task::ready(()),
             _sources_task: Task::ready(()),
             _subscriptions: subscriptions,
@@ -793,6 +796,7 @@ impl Review {
 
     pub(super) fn set_viewed(&mut self, file: &ChangedFile, viewed: bool, cx: &mut Context<Self>) {
         if viewed {
+            self.markdown_previews.remove(file.path.as_str());
             self.viewed.insert(file.path.clone(), file.blob_sha.clone());
         } else {
             self.viewed.remove(&file.path);
@@ -1128,7 +1132,18 @@ impl Review {
                 .into_any_element();
         }
         let model = AnnotationModel::build(self, cx);
-        let annotations = model.annotations();
+        let previews = self.markdown_preview_texts(cx);
+        let mut annotations: Vec<_> = previews
+            .keys()
+            .map(|path| {
+                DiffAnnotation::file(
+                    SharedString::from(format!("{}{path}", super::syntax::PREVIEW_PREFIX)),
+                    path.clone(),
+                )
+            })
+            .collect();
+        annotations.extend(model.annotations());
+        let full_context = self.full_context;
         let this = cx.entity().downgrade();
         let hover_model = this.clone();
         let click_model = this.clone();
@@ -1146,7 +1161,7 @@ impl Review {
         let header_entity = this.clone();
         let detected = self.detected_languages();
         let overrides = Arc::new(self.language_overrides.clone());
-        let previewing = self.markdown_preview.clone();
+        let previewing = Arc::new(previews.keys().cloned().collect::<HashSet<_>>());
         let mut decorations = self.lsp.decorations();
         decorations.extend(self.rebased_decorations(cx));
         let mut span_highlights = self.lsp.span_highlights();
@@ -1159,7 +1174,23 @@ impl Review {
             .hunk_separator(DiffHunkSeparator::Simple)
             .change_indicator(DiffChangeIndicator::Bars)
             .annotations(annotations)
-            .render_annotation(move |annotation, window, cx| model.render(annotation, window, cx))
+            .render_annotation(move |annotation, window, cx| {
+                match previews.get(annotation.path()).filter(|_| {
+                    annotation
+                        .id()
+                        .to_string()
+                        .starts_with(super::syntax::PREVIEW_PREFIX)
+                }) {
+                    Some((text, partial)) => super::syntax::render_markdown_preview(
+                        annotation.path(),
+                        text,
+                        *partial,
+                        full_context,
+                        cx,
+                    ),
+                    None => model.render(annotation, window, cx),
+                }
+            })
             .decorations(decorations)
             .span_highlights(span_highlights)
             .when_some(text_cursor, |this, cursor| this.text_cursor(cursor))
@@ -1174,7 +1205,7 @@ impl Review {
                     file,
                     detected.get(file.path()).cloned(),
                     overrides.contains_key(&path),
-                    previewing.as_ref() == Some(file.path()),
+                    previewing.contains(file.path()),
                     entity.clone(),
                     cx,
                 );
@@ -1338,7 +1369,6 @@ impl Render for Review {
             .then(|| self.render_header(window, cx))
             .flatten();
         let peek = self.render_peek(cx);
-        let preview = self.render_markdown_preview(cx);
         let banner = self.render_revision_banner(cx);
         let search = self.render_search_bar(cx);
         let diff = self.render_diff(cx);
@@ -1368,23 +1398,7 @@ impl Render for Review {
                         .into_any_element(),
                     None => diff,
                 };
-                match preview {
-                    Some(preview) => container.child(
-                        h_resizable("review-markdown-preview")
-                            .child(
-                                resizable_panel()
-                                    .size_range(rem * 16. ..rem * 400.)
-                                    .child(main),
-                            )
-                            .child(
-                                resizable_panel()
-                                    .size(rem * 36.)
-                                    .size_range(rem * 16. ..rem * 120.)
-                                    .child(preview),
-                            ),
-                    ),
-                    None => container.child(main),
-                }
+                container.child(main)
             }))
             .when_some(hover, |this, hover| this.child(hover))
     }

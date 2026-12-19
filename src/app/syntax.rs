@@ -1,10 +1,10 @@
-//! Per-file syntax language overrides and the Markdown preview pane.
+//! Per-file syntax language overrides and in-place Markdown previews.
 
 use std::collections::HashMap;
 use std::sync::Arc;
 
 use gpui_kit::component::{
-    ActiveTheme as _, Icon, IconName, Sizable as _, StyledExt as _,
+    ActiveTheme as _, Icon, Sizable as _,
     button::{Button, ButtonVariants as _},
     diff::{DiffFile, DiffSide},
     h_flex,
@@ -14,9 +14,8 @@ use gpui_kit::component::{
     v_flex,
 };
 use gpui_kit::{
-    Anchor, AnyElement, App, Context, InteractiveElement as _, IntoElement, ParentElement as _,
-    SharedString, StatefulInteractiveElement as _, Styled as _, WeakEntity, div,
-    prelude::FluentBuilder as _, px,
+    Anchor, AnyElement, App, Context, IntoElement, ParentElement as _, SharedString, Styled as _,
+    WeakEntity, div, prelude::FluentBuilder as _, px,
 };
 
 use super::review::{Review, ReviewEvent};
@@ -155,12 +154,13 @@ impl Review {
         let still_markdown = files
             .iter()
             .any(|file| *file.path() == path && file.language().as_ref() == MARKDOWN);
-        if self.markdown_preview.as_ref() == Some(&path) && !still_markdown {
-            self.markdown_preview = None;
-        }
+        let unpreview = !still_markdown && self.markdown_previews.remove(&path);
         self.diff.update(cx, |state, cx| {
             let anchor = state.top_visible_line(DiffSide::Modified);
             state.set_files(files, cx);
+            if unpreview {
+                state.set_file_collapsed(&path, false, cx);
+            }
             if let Some(anchor) = anchor
                 && state.has_line(&anchor)
             {
@@ -170,24 +170,25 @@ impl Review {
         cx.notify();
     }
 
-    /// Opens the Markdown preview for `path`, or closes it if it already
-    /// shows that file.
+    /// Shows `path` rendered as Markdown in place of its code, or shows its
+    /// code again if it is already previewed.
     pub fn toggle_markdown_preview_for(&mut self, path: SharedString, cx: &mut Context<Self>) {
-        if self.markdown_preview.as_ref() == Some(&path) {
-            self.markdown_preview = None;
-        } else {
-            self.markdown_preview = Some(path);
+        let previewing = !self.markdown_previews.remove(&path);
+        if previewing {
+            self.markdown_previews.insert(path.clone());
         }
+        self.diff.update(cx, |state, cx| {
+            state.set_file_collapsed(&path, previewing, cx);
+            if previewing {
+                state.scroll_to_file(&path, cx);
+            }
+        });
         cx.notify();
     }
 
-    /// The command: closes an open preview, or previews the selected file
-    /// when it is Markdown.
+    /// The command: toggles the preview of the selected file when it is
+    /// Markdown.
     pub fn toggle_markdown_preview(&mut self, cx: &mut Context<Self>) {
-        if self.markdown_preview.take().is_some() {
-            cx.notify();
-            return;
-        }
         let Some(path) = self.selected_file.clone() else {
             return;
         };
@@ -197,9 +198,8 @@ impl Review {
             .files()
             .iter()
             .any(|file| *file.path() == path && file.language().as_ref() == MARKDOWN);
-        if is_markdown {
-            self.markdown_preview = Some(path);
-            cx.notify();
+        if is_markdown || self.markdown_previews.contains(&path) {
+            self.toggle_markdown_preview_for(path, cx);
         } else {
             cx.emit(ReviewEvent::Notify(
                 "The selected file isn't Markdown. Set its language to Markdown to preview it."
@@ -208,111 +208,72 @@ impl Review {
         }
     }
 
-    pub(super) fn render_markdown_preview(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
-        let path = self.markdown_preview.clone()?;
-        let file = self
-            .diff
-            .read(cx)
-            .files()
-            .iter()
-            .find(|file| *file.path() == path)
-            .cloned();
-        let (_, name) = super::format::split_path(&path);
-        let body = match file {
-            Some(file) => {
-                let (text, partial) = file_text(&file);
-                v_flex()
-                    .when(partial, |this| {
-                        this.child(
-                            div()
-                                .px_4()
-                                .py_2()
-                                .text_xs()
-                                .text_color(cx.theme().muted_foreground)
-                                .border_b_1()
-                                .border_color(cx.theme().border)
-                                .child(if self.full_context {
-                                    "Showing only the lines included in this diff."
-                                } else {
-                                    "Showing only the lines included in the diff while the full file loads…"
-                                }),
-                        )
-                    })
-                    .child(
-                        div().p_4().text_sm().child(
-                            TextView::markdown(
-                                SharedString::from(format!("markdown-preview-{path}")),
-                                text,
-                            )
-                            .selectable(true),
-                        ),
-                    )
-                    .into_any_element()
+    /// The text of each previewed file, and whether it is only an excerpt.
+    /// Forgets previews whose file was expanded, by the user or by a jump to
+    /// one of its lines, or that left the diff.
+    pub(super) fn markdown_preview_texts(
+        &mut self,
+        cx: &mut Context<Self>,
+    ) -> Arc<HashMap<SharedString, (SharedString, bool)>> {
+        let state = self.diff.read(cx);
+        let mut texts = HashMap::new();
+        self.markdown_previews.retain(|path| {
+            let file = state.files().iter().find(|file| file.path() == path);
+            match file {
+                Some(file) if state.is_file_collapsed(path) => {
+                    let (text, partial) = file_text(file);
+                    texts.insert(path.clone(), (text.into(), partial));
+                    true
+                }
+                _ => false,
             }
-            None => div()
-                .p_4()
-                .text_sm()
-                .text_color(cx.theme().muted_foreground)
-                .child("This file isn't part of the current diff.")
-                .into_any_element(),
-        };
-        Some(
-            v_flex()
-                .size_full()
-                .min_w_0()
-                .border_l_1()
-                .border_color(cx.theme().border)
-                .bg(cx.theme().background)
-                .child(
-                    h_flex()
-                        .h_8()
-                        .flex_none()
-                        .px_3()
-                        .gap_2()
-                        .bg(cx.theme().secondary)
-                        .border_b_1()
-                        .border_color(cx.theme().border)
-                        .child(
-                            Icon::new(gpui_kit::assets::IconName::BookOpen)
-                                .small()
-                                .text_color(cx.theme().muted_foreground),
-                        )
-                        .child(
-                            div()
-                                .text_xs()
-                                .font_medium()
-                                .truncate()
-                                .child(format!("Preview {name}")),
-                        )
-                        .child(div().flex_1())
-                        .child(
-                            Button::new("markdown-preview-close")
-                                .ghost()
-                                .xsmall()
-                                .icon(IconName::Close)
-                                .accessibility_label("Close preview")
-                                .tooltip_with_action(
-                                    "Close preview",
-                                    &ToggleMarkdownPreview,
-                                    Some(CONTEXT),
-                                )
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.markdown_preview = None;
-                                    cx.notify();
-                                })),
-                        ),
-                )
-                .child(
-                    div()
-                        .id("markdown-preview-scroll")
-                        .flex_1()
-                        .min_h_0()
-                        .overflow_y_scroll()
-                        .child(body),
-                )
-                .into_any_element(),
-        )
+        });
+        Arc::new(texts)
     }
+}
+
+/// Prefix of the annotation IDs that carry Markdown previews.
+pub(super) const PREVIEW_PREFIX: &str = "markdown-preview-";
+
+/// A file's rendered Markdown, shown beneath its header in place of its code.
+pub(super) fn render_markdown_preview(
+    path: &SharedString,
+    text: &SharedString,
+    partial: bool,
+    full_context: bool,
+    cx: &App,
+) -> AnyElement {
+    v_flex()
+        .w_full()
+        .bg(cx.theme().background)
+        .border_b_1()
+        .border_color(cx.theme().border)
+        .when(partial, |this| {
+            this.child(
+                div()
+                    .px_4()
+                    .py_2()
+                    .text_xs()
+                    .text_color(cx.theme().muted_foreground)
+                    .border_b_1()
+                    .border_color(cx.theme().border)
+                    .child(if full_context {
+                        "Showing only the lines included in this diff."
+                    } else {
+                        "Showing only the lines included in the diff while the full file loads…"
+                    }),
+            )
+        })
+        .child(
+            div().px_6().py_4().text_sm().child(
+                TextView::markdown(
+                    SharedString::from(format!("{PREVIEW_PREFIX}{path}")),
+                    text.clone(),
+                )
+                .selectable(true),
+            ),
+        )
+        .into_any_element()
 }
 
 /// The language picker and Markdown preview toggle in a file's header.
