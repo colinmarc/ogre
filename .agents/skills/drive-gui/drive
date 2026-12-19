@@ -1,0 +1,555 @@
+#!/usr/bin/env python3
+"""Drive a debug build of Ogre through the gpui-kit driver.
+
+One background app per worktree, with throwaway state, reachable from any
+shell call. See SKILL.md beside this file, or `drive --help`.
+"""
+
+import argparse
+import hashlib
+import json
+import os
+import re
+import shlex
+import shutil
+import signal
+import socket
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[3]
+
+# Unix socket paths are limited to about 100 bytes, which scratch and
+# temporary directories on macOS exceed, so the session lives under /tmp.
+SESSION = Path(
+    os.environ.get("OGRE_DRIVE_DIR")
+    or f"/tmp/ogre-drive-{hashlib.sha1(str(ROOT).encode()).hexdigest()[:8]}"
+)
+SOCK = SESSION / "sock"
+PID = SESSION / "pid"
+LOG = SESSION / "app.log"
+SHOTS = SESSION / "shots"
+LAST = SESSION / "last.png"
+
+# Roles asked for when `find` is given no selector: the driver has no
+# "everything" query.
+ROLES = [
+    "button", "link", "checkbox", "switch", "radiobutton", "textinput",
+    "multilinetextinput", "searchinput", "combobox", "slider", "tab",
+    "menuitem", "listitem", "treeitem", "row", "spinbutton", "passwordinput",
+    "document", "dialog", "alertdialog", "alert", "status", "tooltip",
+]  # fmt: skip
+SELECTOR_PREFIXES = ("id:", "label:", "role:", "within=")
+LOCAL = {"shot", "find", "settle", "wait-for"}
+
+
+class Failure(Exception):
+    pass
+
+
+def log_tail(lines=15):
+    try:
+        text = LOG.read_text(errors="replace").strip().splitlines()
+    except OSError:
+        return ""
+    return "\n".join(f"  | {line}" for line in text[-lines:])
+
+
+def running_pid():
+    try:
+        pid = int(PID.read_text())
+        os.kill(pid, 0)
+    except (OSError, ValueError):
+        return None
+    return pid
+
+
+class Driver:
+    """A connection to the app's driver socket."""
+
+    def __init__(self):
+        if running_pid() is None:
+            hint = log_tail()
+            raise Failure(
+                "no driven app is running for this worktree; run `drive start`"
+                + (f"\nlast log lines ({LOG}):\n{hint}" if hint else "")
+            )
+        self.sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        try:
+            self.sock.connect(str(SOCK))
+        except OSError as error:
+            raise Failure(f"cannot reach the app at {SOCK}: {error}\n{log_tail()}")
+        self.file = self.sock.makefile("rw", encoding="utf-8", newline="\n")
+
+    def send(self, line):
+        """Sends one protocol line and returns the decoded reply."""
+        line = line.strip()
+        wait = re.match(r"wait\s+(\d+)", line)
+        self.sock.settimeout(60 + (int(wait.group(1)) / 1000 if wait else 0))
+        try:
+            self.file.write(line + "\n")
+            self.file.flush()
+            reply = self.file.readline()
+        except OSError as error:
+            raise Failure(f"`{line}`: the app did not answer ({error})\n{log_tail()}")
+        if not reply:
+            if line == "quit":
+                return {"ok": True}
+            raise Failure(f"`{line}`: the app closed the connection\n{log_tail()}")
+        return json.loads(reply)
+
+    def must(self, line):
+        reply = self.send(line)
+        if not reply.get("ok"):
+            raise Failure(f"`{line}`: {reply.get('error')}")
+        return reply
+
+
+def quote(value):
+    return '"' + value.replace("\\", "\\\\").replace('"', '\\"') + '"'
+
+
+def protocol_line(args):
+    """Rebuilds a driver line from shell words, restoring the quotes the shell
+    removed: `click label:"Mark all read"` arrives as two words."""
+    if args[0] == "type":
+        rest = args[1:]
+        head = [rest.pop(0)] if rest and rest[0].startswith("delay=") else []
+        return " ".join(["type", *head, " ".join(rest)])
+    words = []
+    for word in args:
+        if not re.search(r"""[\s"']""", word):
+            words.append(word)
+            continue
+        for prefix in SELECTOR_PREFIXES:
+            if word.startswith(prefix):
+                words.append(prefix + quote(word[len(prefix) :]))
+                break
+        else:
+            words.append(quote(word))
+    return " ".join(words)
+
+
+def capture(driver, path):
+    reply = driver.must(f"screenshot {quote(str(path))}")
+    return reply
+
+
+def frame_digest(driver):
+    capture(driver, LAST)
+    return hashlib.sha1(LAST.read_bytes()).digest()
+
+
+def settle(driver, timeout=20.0, quiet=0.35):
+    """Waits until the window stops changing: loading placeholders animate,
+    so a still window has finished loading. Returns whether it settled."""
+    deadline = time.monotonic() + timeout
+    previous = frame_digest(driver)
+    still_since = time.monotonic()
+    while time.monotonic() < deadline:
+        driver.must("wait 120")
+        digest = frame_digest(driver)
+        now = time.monotonic()
+        if digest != previous:
+            previous, still_since = digest, now
+        elif now - still_since >= quiet:
+            return True
+    return False
+
+
+def sips(*args):
+    if not shutil.which("sips"):
+        return False
+    result = subprocess.run(["sips", *args], capture_output=True, text=True)
+    if result.returncode != 0:
+        raise Failure(f"sips failed: {result.stderr.strip() or result.stdout.strip()}")
+    return True
+
+
+def shot_path(name):
+    if name is None:
+        SHOTS.mkdir(parents=True, exist_ok=True)
+        taken = [int(m.group(1)) for p in SHOTS.glob("shot-*.png") if (m := re.match(r"shot-(\d+)", p.name))]
+        return SHOTS / f"shot-{max(taken, default=0) + 1:03}.png"
+    if "/" in name:
+        path = Path(name).expanduser().resolve()
+    else:
+        path = SHOTS / name
+    if path.suffix != ".png":
+        path = path.with_name(path.name + ".png")
+    path.parent.mkdir(parents=True, exist_ok=True)
+    return path
+
+
+def cmd_shot(driver, args):
+    parser = argparse.ArgumentParser(prog="drive shot")
+    parser.add_argument("name", nargs="?")
+    parser.add_argument("--crop", metavar="X,Y,W,H")
+    parser.add_argument("--full", action="store_true")
+    parser.add_argument("--no-settle", action="store_true")
+    parser.add_argument("--timeout", type=float, default=20.0)
+    opts = parser.parse_args(args)
+
+    crop = None
+    if opts.crop:
+        try:
+            crop = [float(part) for part in opts.crop.split(",")]
+            assert len(crop) == 4 and crop[2] > 0 and crop[3] > 0
+        except (ValueError, AssertionError):
+            raise Failure("--crop takes X,Y,W,H in logical pixels, such as 600,80,400,200")
+
+    settled = opts.no_settle or settle(driver, opts.timeout)
+    path = shot_path(opts.name)
+    reply = capture(driver, path)
+    scale = reply["scale"]
+    width, height = reply["width"], reply["height"]
+    logical = (round(width / scale), round(height / scale))
+
+    if crop:
+        x, y, w, h = crop
+        x, y = max(0, min(x, logical[0] - 1)), max(0, min(y, logical[1] - 1))
+        w, h = min(w, logical[0] - x), min(h, logical[1] - y)
+        px = [round(v * scale) for v in (x, y, w, h)]
+        if not sips("-c", str(px[3]), str(px[2]), "--cropOffset", str(px[1]), str(px[0]), str(path)):
+            raise Failure("--crop needs sips (macOS)")
+        note = (
+            f"{px[2]}x{px[3]} px, {scale:g}x zoom of the {w:g}x{h:g} region at {x:g},{y:g}: "
+            f"click at {x:g}+px/{scale:g}, {y:g}+py/{scale:g}"
+        )
+    elif scale != 1 and not opts.full and sips("--resampleWidth", str(logical[0]), str(path)):
+        note = f"{logical[0]}x{logical[1]}, image pixels are click coordinates"
+    else:
+        note = f"{width}x{height} at {scale:g}x: divide image pixels by {scale:g} for click coordinates"
+    print(f"{path}  ({note})")
+    if not settled:
+        print(
+            f"note: the window was still changing after {opts.timeout:g}s (loading, an animation "
+            "or a blinking caret), so this frame may be mid-change",
+            file=sys.stderr,
+        )
+
+
+def describe(element):
+    bounds = element["bounds"]
+    x = bounds["x"] + bounds["width"] / 2
+    y = bounds["y"] + bounds["height"] / 2
+    parts = [f"{element.get('role') or '-':<10}", json.dumps(element.get("label") or "", ensure_ascii=False)]
+    if element.get("path"):
+        parts.append(f"id:{element['path'][-1]}")
+    parts.append(f"@{x:.0f},{y:.0f}")
+    parts.append(f"{bounds['width']:.0f}x{bounds['height']:.0f}")
+    if element.get("value") not in (None, ""):
+        parts.append(f"value={json.dumps(element['value'], ensure_ascii=False)}")
+    for flag in ("focused", "disabled", "checked", "selected", "expanded"):
+        if element.get(flag):
+            parts.append(flag)
+    if not element.get("visible", True):
+        parts.append("hidden")
+    return "  ".join(parts)
+
+
+def find(driver, selector):
+    """Elements matching a selector, or every control when it is empty."""
+    if selector:
+        return driver.must("find " + protocol_line(selector))["elements"]
+    elements = []
+    for role in ROLES:
+        elements += driver.must(f"find role:{role}")["elements"]
+    elements.sort(key=lambda e: (e["bounds"]["y"], e["bounds"]["x"]))
+    return elements
+
+
+def cmd_find(driver, args):
+    parser = argparse.ArgumentParser(prog="drive find")
+    parser.add_argument("selector", nargs="*")
+    parser.add_argument("--all", action="store_true", help="include hidden elements and repeats")
+    parser.add_argument("--json", action="store_true")
+    opts = parser.parse_args(args)
+    elements = find(driver, opts.selector)
+    if opts.json:
+        print(json.dumps(elements, indent=1, ensure_ascii=False))
+        return
+    if not opts.all:
+        elements = [e for e in elements if e.get("visible", True)]
+    if not elements:
+        raise Failure("nothing matches" + (" (try --all for hidden elements)" if not opts.all else ""))
+    # Diff lines and list rows repeat one label with a different number;
+    # show the first of each run and count the rest.
+    groups = {}
+    for element in elements:
+        pattern = (element.get("role"), re.sub(r"\d+", "#", element.get("label") or ""))
+        groups.setdefault(pattern, []).append(element)
+    shown = set()
+    for element in elements:
+        pattern = (element.get("role"), re.sub(r"\d+", "#", element.get("label") or ""))
+        group = groups[pattern]
+        if opts.all or len(group) <= 3:
+            print(describe(element))
+        elif pattern not in shown:
+            shown.add(pattern)
+            print(f"{describe(element)}  (+{len(group) - 1} more like {json.dumps(pattern[1], ensure_ascii=False)})")
+
+
+def cmd_settle(driver, args):
+    parser = argparse.ArgumentParser(prog="drive settle")
+    parser.add_argument("--timeout", type=float, default=20.0)
+    opts = parser.parse_args(args)
+    if not settle(driver, opts.timeout):
+        raise Failure(f"the window was still changing after {opts.timeout:g}s")
+    print("settled")
+
+
+def cmd_wait_for(driver, args):
+    parser = argparse.ArgumentParser(prog="drive wait-for")
+    parser.add_argument("selector", nargs="+")
+    parser.add_argument("--gone", action="store_true", help="wait until nothing matches")
+    parser.add_argument("--timeout", type=float, default=20.0)
+    opts = parser.parse_args(args)
+    deadline = time.monotonic() + opts.timeout
+    while True:
+        matches = [e for e in find(driver, opts.selector) if e.get("visible", True)]
+        if bool(matches) != opts.gone:
+            print(describe(matches[0]) if matches else "gone")
+            return
+        if time.monotonic() >= deadline:
+            state = "still present" if opts.gone else "did not appear"
+            raise Failure(f"{' '.join(opts.selector)} {state} within {opts.timeout:g}s")
+        driver.must("wait 150")
+
+
+def run_line(driver, args):
+    """Runs one command: ours if it is one, otherwise the driver's."""
+    if args[0] == "shot":
+        return cmd_shot(driver, args[1:])
+    if args[0] == "find":
+        return cmd_find(driver, args[1:])
+    if args[0] == "settle":
+        return cmd_settle(driver, args[1:])
+    if args[0] == "wait-for":
+        return cmd_wait_for(driver, args[1:])
+    if args[0] == "screenshot":
+        raise Failure("use `shot [name]`: it waits for loading and scales the image to click coordinates")
+    if args[0] == "quit":
+        raise Failure("use `drive stop`")
+    line = protocol_line(args)
+    reply = driver.must(line)
+    reply.pop("ok")
+    detail = " ".join(f"{key}={json.dumps(value, ensure_ascii=False)}" for key, value in reply.items())
+    print(f"ok: {line}" + (f"  -> {detail}" if detail else ""))
+
+
+def cmd_run(args):
+    parser = argparse.ArgumentParser(
+        prog="drive run", description="Run several commands, one per argument or per line of stdin."
+    )
+    parser.add_argument("lines", nargs="*")
+    opts = parser.parse_args(args)
+    lines = opts.lines or sys.stdin.read().splitlines()
+    driver = Driver()
+    for line in lines:
+        line = line.strip()
+        if not line or line.startswith("#"):
+            continue
+        name = line.split()[0]
+        if name == "type":
+            # The rest of the line is typed as written.
+            rest = line[len(name) :].lstrip()
+            run_line(driver, ["type", rest])
+        else:
+            run_line(driver, shlex.split(line))
+
+
+def build():
+    started = time.monotonic()
+    process = subprocess.run(
+        ["cargo", "build", "--features", "driver", "--message-format=json-render-diagnostics"],
+        cwd=ROOT,
+        capture_output=True,
+        text=True,
+    )
+    if process.returncode != 0:
+        sys.stderr.write(process.stderr[-6000:])
+        raise Failure("cargo build --features driver failed")
+    binary = None
+    for line in process.stdout.splitlines():
+        try:
+            message = json.loads(line)
+        except ValueError:
+            continue
+        if message.get("reason") == "compiler-artifact" and message.get("executable"):
+            if message.get("target", {}).get("name") == "ogre":
+                binary = message["executable"]
+    if not binary:
+        raise Failure("cargo build did not report the ogre binary")
+    print(f"built in {time.monotonic() - started:.0f}s")
+    return binary
+
+
+def stop(quiet=False):
+    pid = running_pid()
+    if pid is None:
+        if not quiet:
+            print("not running")
+    else:
+        try:
+            Driver().send("quit")
+        except Failure:
+            pass
+        for _ in range(30):
+            if running_pid() is None:
+                break
+            time.sleep(0.1)
+        else:
+            os.kill(pid, signal.SIGTERM)
+        if not quiet:
+            print("stopped")
+    for path in (SOCK, PID, LAST):
+        path.unlink(missing_ok=True)
+
+
+def cmd_start(args):
+    parser = argparse.ArgumentParser(
+        prog="drive start",
+        description="Build with the driver feature and launch the app in the background, "
+        "replacing a running one. Without PULL it opens the inbox.",
+    )
+    parser.add_argument("pull", nargs="?", help="owner/repo#123 or a pull request URL")
+    parser.add_argument("--size", default="1200x800", help="window size in logical pixels")
+    parser.add_argument("--fresh", action="store_true", help="wipe drafts, viewed marks and read state first")
+    parser.add_argument("--no-build", action="store_true", help="launch the binary from the last start")
+    parser.add_argument("--foreground", action="store_true", help="show the window on screen")
+    parser.add_argument("--timeout", type=float, default=30.0, help="seconds to wait for loading")
+    opts = parser.parse_args(args)
+    if not re.fullmatch(r"\d+x\d+", opts.size):
+        raise Failure("--size looks like 1200x800")
+
+    if len(os.fsencode(SOCK)) > 90:
+        raise Failure(f"{SOCK} is too long for a Unix socket; point OGRE_DRIVE_DIR somewhere short")
+    SESSION.mkdir(mode=0o700, exist_ok=True)
+    binary_note = SESSION / "binary"
+    if opts.no_build:
+        if not binary_note.exists():
+            raise Failure("--no-build needs an earlier `drive start` in this worktree")
+        binary = binary_note.read_text()
+    else:
+        binary = build()
+        binary_note.write_text(binary)
+
+    stop(quiet=True)
+    if opts.fresh:
+        shutil.rmtree(SESSION / "data", ignore_errors=True)
+
+    env = dict(os.environ)
+    env.update(
+        OGRE_DATA_DIR=str(SESSION / "data"),
+        OGRE_CACHE_DIR=str(SESSION / "cache"),
+        GPUI_KIT_DRIVER=f"socket:{SOCK}",
+        GPUI_KIT_DRIVER_SIZE=opts.size,
+    )
+    env.pop("GPUI_KIT_DRIVER_FOREGROUND", None)
+    if opts.foreground:
+        env["GPUI_KIT_DRIVER_FOREGROUND"] = "1"
+    with open(LOG, "w") as log:
+        process = subprocess.Popen(
+            [binary, *([opts.pull] if opts.pull else [])],
+            cwd=ROOT,
+            env=env,
+            stdin=subprocess.DEVNULL,
+            stdout=log,
+            stderr=subprocess.STDOUT,
+            start_new_session=True,
+        )
+    PID.write_text(str(process.pid))
+
+    deadline = time.monotonic() + 20
+    while not SOCK.is_socket():
+        if process.poll() is not None:
+            PID.unlink(missing_ok=True)
+            raise Failure(f"the app exited with status {process.returncode} before the driver started\n{log_tail()}")
+        if time.monotonic() > deadline:
+            process.terminate()
+            PID.unlink(missing_ok=True)
+            raise Failure(f"the driver socket did not appear within 20s\n{log_tail()}")
+        time.sleep(0.1)
+
+    driver = Driver()
+    # The first frames can be still before loading begins.
+    driver.must("wait 400")
+    settled = settle(driver, opts.timeout, quiet=0.8)
+    print(f"started {opts.pull or 'the inbox'} at {opts.size} (pid {process.pid})")
+    print(f"state, log and screenshots: {SESSION}")
+    if not settled:
+        print(f"note: still loading after {opts.timeout:g}s; `drive settle` waits longer", file=sys.stderr)
+
+
+def cmd_status(args):
+    pid = running_pid()
+    print(f"{'running, pid ' + str(pid) if pid else 'not running'}")
+    print(f"session: {SESSION}")
+    print(f"data:    {SESSION / 'data'} (ogre.sqlite)")
+    print(f"log:     {LOG}")
+    print(f"shots:   {SHOTS}")
+
+
+def cmd_log(args):
+    parser = argparse.ArgumentParser(prog="drive log")
+    parser.add_argument("-n", type=int, default=40)
+    opts = parser.parse_args(args)
+    print(log_tail(opts.n) or "(empty)")
+
+
+USAGE = """\
+usage: drive <command> [args]
+
+session
+  start [PULL] [--size WxH] [--fresh] [--no-build] [--foreground]
+                      build, then (re)launch in the background and wait for loading
+  stop                quit the app
+  status              where the session's state, log and screenshots are
+  log [-n N]          the app's last log lines
+
+looking
+  shot [NAME] [--crop X,Y,W,H] [--full] [--no-settle]
+                      wait for the window to stop changing, then screenshot;
+                      prints the PNG's path. Image pixels are click coordinates.
+                      --crop zooms into a region given in click coordinates.
+  find [SELECTOR] [--all] [--json]
+                      list controls (all of them without a selector), one per line
+  wait-for SELECTOR [--gone] [--timeout S]
+  settle [--timeout S]
+
+acting: any driver command, passed through
+  click <target> [right|middle] [count=N] [mods=cmd,shift]
+  move <target> | drag <target> <target> | scroll <target> <dx> <dy> [line|pixel]
+  key <keystroke>...  | type <text> | wait <ms> | resize <w> <h>
+  appearance light|dark | record start <path.mp4|gif> | record stop
+
+  run [LINE...]       several commands in order, from arguments or stdin lines
+
+A target is `X Y` or a selector: id:<id> label:<label> role:<role> within=<id> nth=<n>.
+"""
+
+
+def main():
+    args = sys.argv[1:]
+    if not args or args[0] in ("-h", "--help", "help"):
+        print(USAGE, end="")
+        return 0
+    commands = {"start": cmd_start, "status": cmd_status, "log": cmd_log, "run": cmd_run}
+    try:
+        if args[0] == "stop":
+            stop()
+        elif args[0] in commands:
+            commands[args[0]](args[1:])
+        else:
+            run_line(Driver(), args)
+    except Failure as failure:
+        print(f"error: {failure}", file=sys.stderr)
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
