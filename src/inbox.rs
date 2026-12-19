@@ -54,7 +54,7 @@ pub fn fetch(client: &Client, store: &Store, repo: Option<&str>) -> Result<Vec<I
         for pull in pulls {
             let visit = store.last_visit(&pull.reference)?;
             let unread = match &visit {
-                Some((opened_at, _)) => pull.updated_at > *opened_at,
+                Some((opened_at, _)) => pull.changed_since(*opened_at),
                 None => true,
             };
             let ignored = ignored.contains(&pull.reference.to_string());
@@ -74,7 +74,49 @@ pub fn fetch(client: &Client, store: &Store, repo: Option<&str>) -> Result<Vec<I
 
 #[cfg(test)]
 mod tests {
+    use jiff::Timestamp;
+
     use super::*;
+    use crate::model::{PullRef, PullState};
+
+    fn summary(updated: &str, others: Option<&str>, latest_is_own: bool) -> PullSummary {
+        let at = |text: &str| text.parse::<Timestamp>().unwrap();
+        PullSummary {
+            reference: PullRef {
+                owner: "o".into(),
+                repo: "r".into(),
+                number: 1,
+            },
+            title: String::new(),
+            author: "me".into(),
+            author_avatar: None,
+            state: PullState::Open,
+            draft: false,
+            updated_at: at(updated),
+            created_at: at("2024-01-01T00:00:00Z"),
+            url: String::new(),
+            comment_count: 0,
+            others_active_at: others.map(at),
+            latest_is_own,
+        }
+    }
+
+    #[test]
+    fn my_own_pushes_do_not_make_a_pull_request_unread() {
+        let visit: Timestamp = "2024-05-02T00:00:00Z".parse().unwrap();
+        let pushed = "2024-05-03T00:00:00Z";
+
+        // Nothing has happened since the visit.
+        assert!(!summary("2024-05-01T00:00:00Z", None, false).changed_since(visit));
+        // I pushed, and the last anyone else did was before the visit.
+        assert!(!summary(pushed, Some("2024-05-01T00:00:00Z"), true).changed_since(visit));
+        assert!(!summary(pushed, None, true).changed_since(visit));
+        // Someone commented after the visit, and then I pushed.
+        assert!(summary(pushed, Some("2024-05-02T12:00:00Z"), true).changed_since(visit));
+        // An update that doesn't end with me is unread, whatever caused it.
+        assert!(summary(pushed, Some("2024-05-01T00:00:00Z"), false).changed_since(visit));
+        assert!(summary(pushed, None, false).changed_since(visit));
+    }
 
     #[test]
     fn the_default_inbox_has_three_sections_across_all_repos() {

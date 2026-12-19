@@ -82,6 +82,24 @@ pub struct PullSummary {
     pub created_at: Timestamp,
     pub url: String,
     pub comment_count: u64,
+    /// When someone other than the viewer last did something here, as far
+    /// back as the recent timeline goes.
+    pub others_active_at: Option<Timestamp>,
+    /// Whether the most recent thing to happen was the viewer's own doing,
+    /// such as a push or a comment.
+    pub latest_is_own: bool,
+}
+
+impl PullSummary {
+    /// Whether there is something to look at since a visit at `opened_at`.
+    /// The viewer's own activity moves `updated_at` too, so an update that
+    /// ends with it only counts if someone else got in before.
+    pub fn changed_since(&self, opened_at: Timestamp) -> bool {
+        if self.updated_at <= opened_at {
+            return false;
+        }
+        !self.latest_is_own || self.others_active_at.is_some_and(|at| at > opened_at)
+    }
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]

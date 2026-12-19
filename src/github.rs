@@ -135,6 +135,7 @@ impl Client {
 
     pub fn search_pulls(&self, query: &str) -> Result<Vec<PullSummary>> {
         let data = self.graphql(SEARCH_QUERY, json!({ "query": query }))?;
+        let viewer = str_at(&data, "/viewer/login");
         let mut pulls = Vec::new();
         for node in array_at(&data, "/search/nodes") {
             if node.get("number").is_none() {
@@ -142,6 +143,8 @@ impl Client {
             }
             let slug = str_at(node, "/repository/nameWithOwner");
             let (owner, repo) = slug.split_once('/').unwrap_or((slug, ""));
+            let updated_at = timestamp_at(node, "/updatedAt")?;
+            let (others_active_at, latest_is_own) = recent_activity(node, viewer, updated_at);
             pulls.push(PullSummary {
                 reference: PullRef {
                     owner: owner.to_string(),
@@ -153,10 +156,12 @@ impl Client {
                 author_avatar: avatar_at(node, "/author/avatarUrl"),
                 state: parse_state(str_at(node, "/state")),
                 draft: node["isDraft"].as_bool().unwrap_or(false),
-                updated_at: timestamp_at(node, "/updatedAt")?,
+                updated_at,
                 created_at: timestamp_at(node, "/createdAt")?,
                 url: str_at(node, "/url").to_string(),
                 comment_count: node["totalCommentsCount"].as_u64().unwrap_or(0),
+                others_active_at,
+                latest_is_own,
             });
         }
         Ok(pulls)
@@ -612,6 +617,36 @@ fn parse_comment(node: &Value) -> Result<Comment> {
     })
 }
 
+/// Reads the tail of a pull request's timeline: when someone other than
+/// `viewer` last did something, and whether the newest item is the viewer's.
+/// An item that can't be read counts as someone else's, at `updated_at`.
+fn recent_activity(pull: &Value, viewer: &str, updated_at: Timestamp) -> (Option<Timestamp>, bool) {
+    let mut others_active_at = None;
+    let mut latest_is_own = false;
+    for item in array_at(pull, "/timelineItems/nodes") {
+        let (at, own) = if let Some(commit) = item.get("commit") {
+            // Nothing records who pushed a commit or when, so a commit the
+            // viewer wrote or committed (in a rebase, say) is taken as theirs.
+            let own = ["/author/user/login", "/committer/user/login"]
+                .iter()
+                .any(|path| !viewer.is_empty() && str_at(commit, path) == viewer);
+            (optional_str_at(commit, "/committedDate"), own)
+        } else {
+            let at = optional_str_at(item, "/submittedAt")
+                .or_else(|| optional_str_at(item, "/createdAt"));
+            let who = item.get("author").or_else(|| item.get("actor"));
+            let own = !viewer.is_empty() && who.is_some_and(|who| str_at(who, "/login") == viewer);
+            (at, own)
+        };
+        let at = at.and_then(|at| at.parse::<Timestamp>().ok());
+        latest_is_own = own && at.is_some();
+        if !latest_is_own {
+            others_active_at = others_active_at.max(Some(at.unwrap_or(updated_at)));
+        }
+    }
+    (others_active_at, latest_is_own)
+}
+
 fn parse_state(state: &str) -> PullState {
     match state {
         "MERGED" => PullState::Merged,
@@ -640,12 +675,39 @@ fn parse_side(side: &str) -> Side {
 
 const SEARCH_QUERY: &str = r#"
 query($query: String!) {
+  viewer { login }
   search(query: $query, type: ISSUE, first: 50) {
     nodes {
       ... on PullRequest {
         number title url state isDraft createdAt updatedAt totalCommentsCount
         author { login avatarUrl }
         repository { nameWithOwner }
+        timelineItems(last: 20, itemTypes: [
+          PULL_REQUEST_COMMIT HEAD_REF_FORCE_PUSHED_EVENT BASE_REF_FORCE_PUSHED_EVENT
+          BASE_REF_CHANGED_EVENT ISSUE_COMMENT PULL_REQUEST_REVIEW REVIEW_REQUESTED_EVENT
+          REVIEW_DISMISSED_EVENT READY_FOR_REVIEW_EVENT CONVERT_TO_DRAFT_EVENT
+          RENAMED_TITLE_EVENT ASSIGNED_EVENT LABELED_EVENT CLOSED_EVENT REOPENED_EVENT
+          MERGED_EVENT
+        ]) {
+          nodes {
+            ... on PullRequestCommit { commit { committedDate author { user { login } } committer { user { login } } } }
+            ... on IssueComment { createdAt author { login } }
+            ... on PullRequestReview { createdAt submittedAt author { login } }
+            ... on HeadRefForcePushedEvent { createdAt actor { login } }
+            ... on BaseRefForcePushedEvent { createdAt actor { login } }
+            ... on BaseRefChangedEvent { createdAt actor { login } }
+            ... on ReviewRequestedEvent { createdAt actor { login } }
+            ... on ReviewDismissedEvent { createdAt actor { login } }
+            ... on ReadyForReviewEvent { createdAt actor { login } }
+            ... on ConvertToDraftEvent { createdAt actor { login } }
+            ... on RenamedTitleEvent { createdAt actor { login } }
+            ... on AssignedEvent { createdAt actor { login } }
+            ... on LabeledEvent { createdAt actor { login } }
+            ... on ClosedEvent { createdAt actor { login } }
+            ... on ReopenedEvent { createdAt actor { login } }
+            ... on MergedEvent { createdAt actor { login } }
+          }
+        }
       }
     }
   }
@@ -781,6 +843,48 @@ mod tests {
         assert!(optional_timestamp_at(&value, "/missing")?.is_none());
         assert!(optional_timestamp_at(&value, "/bad").is_err());
         Ok(())
+    }
+
+    fn activity(items: Value) -> (Option<Timestamp>, bool) {
+        let pull = json!({ "timelineItems": { "nodes": items } });
+        recent_activity(&pull, "me", "2024-06-01T00:00:00Z".parse().unwrap())
+    }
+
+    #[test]
+    fn a_push_of_my_own_is_not_someone_elses_activity() {
+        let (others, own) = activity(json!([
+            { "createdAt": "2024-05-01T10:00:00Z", "author": { "login": "bob" } },
+            { "commit": { "committedDate": "2024-05-02T10:00:00Z", "author": { "user": { "login": "me" } }, "committer": { "user": null } } },
+            { "createdAt": "2024-05-02T10:01:00Z", "actor": { "login": "me" } },
+        ]));
+        assert_eq!(others, Some("2024-05-01T10:00:00Z".parse().unwrap()));
+        assert!(own);
+    }
+
+    #[test]
+    fn a_commit_i_rebased_counts_as_mine_but_anothers_does_not() {
+        let rebased = json!({ "commit": { "committedDate": "2024-05-02T10:00:00Z", "author": { "user": { "login": "bob" } }, "committer": { "user": { "login": "me" } } } });
+        assert_eq!(activity(json!([rebased])), (None, true));
+
+        let theirs = json!({ "commit": { "committedDate": "2024-05-02T10:00:00Z", "author": { "user": null }, "committer": { "user": { "login": "bob" } } } });
+        let (others, own) = activity(json!([theirs]));
+        assert_eq!(others, Some("2024-05-02T10:00:00Z".parse().unwrap()));
+        assert!(!own);
+    }
+
+    #[test]
+    fn a_review_is_dated_by_its_submission_and_the_unreadable_by_the_update() {
+        let (others, own) = activity(json!([
+            { "createdAt": "2024-05-01T10:00:00Z", "submittedAt": "2024-05-03T10:00:00Z", "author": { "login": "bob" } },
+            { "createdAt": "2024-05-04T10:00:00Z", "actor": { "login": "me" } },
+        ]));
+        assert_eq!(others, Some("2024-05-03T10:00:00Z".parse().unwrap()));
+        assert!(own);
+
+        let (others, own) = activity(json!([{}]));
+        assert_eq!(others, Some("2024-06-01T00:00:00Z".parse().unwrap()));
+        assert!(!own);
+        assert_eq!(activity(json!([])), (None, false));
     }
 
     #[test]
