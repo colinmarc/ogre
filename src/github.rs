@@ -162,6 +162,7 @@ impl Client {
                 comment_count: node["totalCommentsCount"].as_u64().unwrap_or(0),
                 others_active_at,
                 latest_is_own,
+                untouched_own: untouched_own(node, viewer, others_active_at),
             });
         }
         Ok(pulls)
@@ -647,6 +648,17 @@ fn recent_activity(pull: &Value, viewer: &str, updated_at: Timestamp) -> (Option
     (others_active_at, latest_is_own)
 }
 
+/// Whether `pull` is the viewer's own and has seen nobody else. Only a
+/// timeline read back to its start can say so.
+fn untouched_own(pull: &Value, viewer: &str, others_active_at: Option<Timestamp>) -> bool {
+    let whole =
+        pull.pointer("/timelineItems/pageInfo/hasPreviousPage") == Some(&Value::Bool(false));
+    !viewer.is_empty()
+        && str_at(pull, "/author/login") == viewer
+        && others_active_at.is_none()
+        && whole
+}
+
 fn parse_state(state: &str) -> PullState {
     match state {
         "MERGED" => PullState::Merged,
@@ -689,6 +701,7 @@ query($query: String!) {
           RENAMED_TITLE_EVENT ASSIGNED_EVENT LABELED_EVENT CLOSED_EVENT REOPENED_EVENT
           MERGED_EVENT
         ]) {
+          pageInfo { hasPreviousPage }
           nodes {
             ... on PullRequestCommit { commit { committedDate author { user { login } } committer { user { login } } } }
             ... on IssueComment { createdAt author { login } }
@@ -885,6 +898,29 @@ mod tests {
         assert_eq!(others, Some("2024-06-01T00:00:00Z".parse().unwrap()));
         assert!(!own);
         assert_eq!(activity(json!([])), (None, false));
+    }
+
+    #[test]
+    fn my_pull_request_is_untouched_until_someone_else_shows_up() {
+        let pull = |author: &str, more: bool| {
+            json!({
+                "author": { "login": author },
+                "timelineItems": { "pageInfo": { "hasPreviousPage": more }, "nodes": [] },
+            })
+        };
+        let other: Option<Timestamp> = Some("2024-05-01T10:00:00Z".parse().unwrap());
+
+        assert!(untouched_own(&pull("me", false), "me", None));
+        assert!(!untouched_own(&pull("me", false), "me", other));
+        assert!(!untouched_own(&pull("bob", false), "me", None));
+        // Older items weren't read, and one of them may be someone else's.
+        assert!(!untouched_own(&pull("me", true), "me", None));
+        assert!(!untouched_own(
+            &json!({ "author": { "login": "me" } }),
+            "me",
+            None
+        ));
+        assert!(!untouched_own(&pull("", false), "", None));
     }
 
     #[test]

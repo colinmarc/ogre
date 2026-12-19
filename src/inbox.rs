@@ -52,6 +52,10 @@ pub fn fetch(client: &Client, store: &Store, repo: Option<&str>) -> Result<Vec<I
         let pulls = client.search_pulls(&query)?;
         let mut entries = Vec::new();
         for pull in pulls {
+            // My own pull request has nothing for me until someone responds.
+            if pull.untouched_own {
+                continue;
+            }
             let visit = store.last_visit(&pull.reference)?;
             let unread = match &visit {
                 Some((opened_at, _)) => pull.changed_since(*opened_at),
@@ -98,6 +102,7 @@ mod tests {
             comment_count: 0,
             others_active_at: others.map(at),
             latest_is_own,
+            untouched_own: false,
         }
     }
 

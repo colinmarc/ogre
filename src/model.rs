@@ -88,6 +88,10 @@ pub struct PullSummary {
     /// Whether the most recent thing to happen was the viewer's own doing,
     /// such as a push or a comment.
     pub latest_is_own: bool,
+    /// Whether this is the viewer's own pull request and nobody else has done
+    /// anything on it yet. False when the timeline goes back further than was
+    /// read, since someone may have.
+    pub untouched_own: bool,
 }
 
 impl PullSummary {
