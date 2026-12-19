@@ -375,6 +375,7 @@ pub fn run(client: Client, store: Store, config: crate::config::Config, initial:
         gpui_kit::init(cx);
         cx.set_http_client(http::UreqClient::new());
         dock::set_icon();
+        dock::set_name();
         let resolved = theming::install(&config, cx);
         if let Some(note) = &resolved.note {
             log::warn!("{note}");
