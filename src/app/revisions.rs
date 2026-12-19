@@ -621,7 +621,6 @@ impl Review {
                         .outline()
                         .xsmall()
                         .label("Full diff")
-                        .child(super::comments::kbd("escape"))
                         .on_click(
                             cx.listener(|this, _, window, cx| this.exit_revision(window, cx)),
                         ),

@@ -1254,7 +1254,7 @@ impl Render for Review {
         let banner = self.render_revision_banner(cx);
         let search = self.render_search_bar(cx);
         let diff = self.render_diff(cx);
-        let hover = self.render_hover(window, cx);
+        let hover = self.render_hover(cx);
         v_flex()
             .size_full()
             .min_w_0()

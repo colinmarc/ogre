@@ -12,7 +12,7 @@ use gpui_kit::{
     Subscription, Window, div,
 };
 
-use super::comments::kbd;
+use super::comments::shortcut_hint;
 use super::review::Review;
 
 pub struct Search {
@@ -209,7 +209,7 @@ impl Review {
                         .xsmall()
                         .icon(IconName::ChevronUp)
                         .accessibility_label("Previous match")
-                        .child(kbd("shift-enter"))
+                        .tooltip(format!("Previous match {}", shortcut_hint("shift-enter")))
                         .on_click(
                             cx.listener(|this, _, window, cx| this.search_step(-1, window, cx)),
                         ),
@@ -220,7 +220,7 @@ impl Review {
                         .xsmall()
                         .icon(IconName::ChevronDown)
                         .accessibility_label("Next match")
-                        .child(kbd("enter"))
+                        .tooltip(format!("Next match {}", shortcut_hint("enter")))
                         .on_click(
                             cx.listener(|this, _, window, cx| this.search_step(1, window, cx)),
                         ),
@@ -232,7 +232,7 @@ impl Review {
                         .xsmall()
                         .icon(IconName::Close)
                         .accessibility_label("Close search")
-                        .child(kbd("escape"))
+                        .tooltip(format!("Close search {}", shortcut_hint("escape")))
                         .on_click(cx.listener(|this, _, window, cx| this.close_search(window, cx))),
                 )
                 .into_any_element(),

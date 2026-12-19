@@ -12,7 +12,6 @@ use gpui_kit::component::{
         DiffState, DiffTextPosition,
     },
     h_flex,
-    kbd::Kbd,
     text::{TextView, TextViewStyle},
     v_flex,
 };
@@ -27,7 +26,6 @@ use super::hover_card::HoverContent;
 use super::peek::Peek;
 use super::review::{Review, ReviewEvent};
 use super::servers::{Lookup, Servers};
-use super::{CONTEXT, FindReferences, GoToDefinition};
 use crate::lsp::{LanguageServer, ServerStatus, Target};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -621,11 +619,7 @@ impl Review {
         }
     }
 
-    pub(super) fn render_hover(
-        &self,
-        window: &Window,
-        cx: &mut Context<Self>,
-    ) -> Option<AnyElement> {
+    pub(super) fn render_hover(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
         let card = self.lsp.hover.as_ref()?;
         let theme = cx.theme();
         let mono = theme.mono_font_family.clone();
@@ -691,15 +685,8 @@ impl Review {
             Some(count) => format!("{count} references"),
             None => "References".to_string(),
         };
-        let action = |id: &'static str, label: String, shortcut: Option<Kbd>| {
-            Button::new(id)
-                .ghost()
-                .xsmall()
-                .label(label)
-                .when_some(shortcut, |this, shortcut| {
-                    this.child(shortcut.appearance(false).text_color(muted))
-                })
-        };
+        let action =
+            |id: &'static str, label: String| Button::new(id).ghost().xsmall().label(label);
         let footer = h_flex()
             .flex_none()
             .px_1p5()
@@ -708,20 +695,12 @@ impl Review {
             .border_t_1()
             .border_color(border)
             .child(
-                action(
-                    "lsp-hover-definition",
-                    "Definition".into(),
-                    Kbd::binding_for_action(&GoToDefinition, Some(CONTEXT), window),
-                )
-                .on_click(cx.listener(|this, _, window, cx| this.go_to_definition(window, cx))),
+                action("lsp-hover-definition", "Definition".into())
+                    .on_click(cx.listener(|this, _, window, cx| this.go_to_definition(window, cx))),
             )
             .child(
-                action(
-                    "lsp-hover-references",
-                    references,
-                    Kbd::binding_for_action(&FindReferences, Some(CONTEXT), window),
-                )
-                .on_click(cx.listener(|this, _, window, cx| this.find_references(window, cx))),
+                action("lsp-hover-references", references)
+                    .on_click(cx.listener(|this, _, window, cx| this.find_references(window, cx))),
             )
             .when_some(
                 self.lsp

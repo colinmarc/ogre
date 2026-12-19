@@ -4,7 +4,7 @@ use std::sync::Arc;
 
 use gpui_kit::component::{
     ActiveTheme as _, Disableable as _, Icon, IconName, Sizable as _, StyledExt as _,
-    button::{Button, ButtonVariants as _},
+    button::{Button, ButtonCustomVariant, ButtonRounded, ButtonVariants as _},
     diff::{DiffAnnotation, DiffLinePosition},
     h_flex,
     input::{Escape as InputEscape, InputEvent, Textarea, TextareaState},
@@ -634,7 +634,18 @@ impl AnnotationModel {
             EditorTarget::Reply { .. } => "Reply".to_string(),
             EditorTarget::EditDraft { .. } => "Edit pending comment".to_string(),
         };
-        let save_hint = kbd("cmd-enter");
+        // The primary action is the accent color on the same quiet button as
+        // Cancel, not a filled one.
+        let hover = cx.theme().accent;
+        let hover = if cx.theme().mode.is_dark() {
+            hover.opacity(0.5)
+        } else {
+            hover
+        };
+        let save_style = ButtonCustomVariant::new(cx)
+            .foreground(cx.theme().primary)
+            .hover(hover)
+            .active(hover);
         v_flex()
             .w_full()
             .when(thread.is_some(), |this| {
@@ -656,7 +667,13 @@ impl AnnotationModel {
                     .text_color(cx.theme().muted_foreground)
                     .child(title),
             )
-            .child(div().px_3().py_2().child(Textarea::new(textarea).small()))
+            .child(
+                div().px_3().py_2().child(
+                    Textarea::new(textarea)
+                        .small()
+                        .rounded(cx.theme().radius * 0.5),
+                ),
+            )
             .child(
                 h_flex()
                     .px_3()
@@ -664,13 +681,13 @@ impl AnnotationModel {
                     .gap_2()
                     .child(
                         Button::new("save-comment")
-                            .primary()
+                            .custom(save_style)
                             .xsmall()
+                            .rounded(ButtonRounded::Small)
                             .label(match target {
                                 EditorTarget::EditDraft { .. } => "Save",
                                 _ => "Add to review",
                             })
-                            .child(save_hint)
                             .on_click(move |_, window, cx| {
                                 let _ = review.update(cx, |this, cx| this.save_comment(window, cx));
                             }),
@@ -679,6 +696,7 @@ impl AnnotationModel {
                         Button::new("submit-comment-now")
                             .outline()
                             .xsmall()
+                            .rounded(ButtonRounded::Small)
                             .label("Submit now")
                             .disabled(self.submitting)
                             .on_click(move |_, window, cx| {
@@ -690,8 +708,8 @@ impl AnnotationModel {
                         Button::new("cancel-comment")
                             .ghost()
                             .xsmall()
+                            .rounded(ButtonRounded::Small)
                             .label("Cancel")
-                            .child(kbd("escape"))
                             .on_click(move |_, window, cx| {
                                 let _ = cancel_review
                                     .update(cx, |this, cx| this.cancel_comment(window, cx));
@@ -965,8 +983,10 @@ fn initials_avatar(initial: String, color: gpui_kit::Hsla) -> AnyElement {
         .into_any_element()
 }
 
-pub fn kbd(stroke: &'static str) -> Kbd {
-    Kbd::new(gpui_kit::Keystroke::parse(stroke).expect("valid keystroke"))
+/// A keystroke spelled the way the platform shows it (`⌘↩`), for the tooltip
+/// of a button whose shortcut isn't bound to an action.
+pub fn shortcut_hint(stroke: &'static str) -> String {
+    Kbd::format(&gpui_kit::Keystroke::parse(stroke).expect("valid keystroke"))
 }
 
 #[cfg(test)]

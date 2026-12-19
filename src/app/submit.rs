@@ -5,7 +5,6 @@ use gpui_kit::component::{
     button::{Button, ButtonVariants as _},
     h_flex,
     input::{Textarea, TextareaState},
-    kbd::Kbd,
     v_flex,
 };
 use gpui_kit::{
@@ -13,7 +12,6 @@ use gpui_kit::{
     ParentElement as _, Render, Styled as _, WeakEntity, Window, div, prelude::FluentBuilder as _,
 };
 
-use super::comments::kbd;
 use super::review::{Review, ReviewEvent};
 use crate::format::{short_sha, split_path};
 use crate::model::{DraftComment, ReviewVerdict};
@@ -38,7 +36,6 @@ impl SubmitDialog {
         verdict: ReviewVerdict,
         label: &'static str,
         icon: Icon,
-        shortcut: Option<Kbd>,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let selected = self.verdict == verdict;
@@ -47,7 +44,6 @@ impl SubmitDialog {
             .small()
             .icon(icon)
             .label(label)
-            .when_some(shortcut, |this, kbd| this.child(kbd))
             .map(|this| {
                 if selected {
                     this.primary()
@@ -122,9 +118,6 @@ impl Render for SubmitDialog {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let muted = cx.theme().muted_foreground;
         let pending = self.drafts.len();
-        let shortcut = |action: &dyn gpui_kit::Action| {
-            Kbd::binding_for_action(action, Some(super::CONTEXT), _window)
-        };
         v_flex()
             .key_context("OgreSubmit")
             .on_action(cx.listener(|this, _: &super::SubmitApprove, window, cx| {
@@ -148,7 +141,6 @@ impl Render for SubmitDialog {
                         ReviewVerdict::Comment,
                         "Comment",
                         Icon::new(gpui_kit::assets::IconName::MessageSquare),
-                        shortcut(&super::SubmitReview),
                         cx,
                     ))
                     .child(self.verdict_button(
@@ -156,7 +148,6 @@ impl Render for SubmitDialog {
                         ReviewVerdict::Approve,
                         "Approve",
                         Icon::new(IconName::CircleCheck),
-                        shortcut(&super::SubmitApprove),
                         cx,
                     ))
                     .child(self.verdict_button(
@@ -164,7 +155,6 @@ impl Render for SubmitDialog {
                         ReviewVerdict::RequestChanges,
                         "Request changes",
                         Icon::new(IconName::CircleX),
-                        shortcut(&super::SubmitRequestChanges),
                         cx,
                     )),
             )
@@ -267,7 +257,6 @@ impl Render for SubmitDialog {
                                 ReviewVerdict::Comment => "Submit comments",
                                 ReviewVerdict::RequestChanges => "Request changes",
                             })
-                            .child(kbd("cmd-enter"))
                             .loading(self.submitting)
                             .disabled(self.submitting)
                             .on_click(cx.listener(|this, _, window, cx| this.submit(window, cx))),
