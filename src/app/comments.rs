@@ -694,7 +694,7 @@ impl AnnotationModel {
                     )
                     .child(
                         Button::new("submit-comment-now")
-                            .outline()
+                            .ghost()
                             .xsmall()
                             .rounded(ButtonRounded::Small)
                             .label("Submit now")
