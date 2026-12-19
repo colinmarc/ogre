@@ -1,13 +1,14 @@
-use std::io::Write as _;
+use std::io::Write;
 
 use anyhow::{Result, bail};
 use clap::{Args, Parser, Subcommand};
 use jiff::Timestamp;
 
+use crate::format::{relative, truncate};
 use crate::github::Client;
 use crate::inbox;
 use crate::model::{DraftComment, PullRef, ReviewVerdict, Side};
-use crate::session::{self, Loaded, TimelineItem};
+use crate::session::{self, Loaded, TimelineItem, Visiting};
 use crate::store::Store;
 
 #[derive(Parser, Debug)]
@@ -81,125 +82,30 @@ pub struct CommentLocation {
 
 pub fn run(command: Command) -> Result<()> {
     if let Command::Config { init } = command {
-        let path = crate::config::config_path();
-        if init {
-            let written = crate::config::write_default()?;
-            println!("wrote {}", written.display());
-        } else {
-            println!(
-                "{}{}",
-                path.display(),
-                if path.exists() {
-                    ""
-                } else {
-                    " (not created yet; run `ogre config --init`)"
-                }
-            );
-            println!("themes: {}", crate::config::themes_dir().display());
-            if let Some(zed) = crate::zed::settings() {
-                println!("zed: light={:?} dark={:?}", zed.light, zed.dark);
-            }
-        }
-        return Ok(());
+        return config(init);
     }
     let client = Client::from_environment()?;
     let store = Store::open_default()?;
     let mut out = std::io::stdout().lock();
     match command {
-        Command::List { repo } => {
-            let sections = inbox::fetch(&client, &store, repo.as_deref())?;
-            for section in sections {
-                if section.pulls.is_empty() {
-                    continue;
-                }
-                writeln!(out, "{}", section.title)?;
-                for entry in &section.pulls {
-                    let marker = if entry.unread { "*" } else { " " };
-                    writeln!(
-                        out,
-                        "{marker} {:<32} {:<60} {} {}",
-                        entry.pull.reference.to_string(),
-                        truncate(&entry.pull.title, 60),
-                        entry.pull.author,
-                        relative(entry.pull.updated_at),
-                    )?;
-                }
-                writeln!(out)?;
-            }
-        }
+        Command::List { repo } => list(&mut out, &client, &store, repo.as_deref()),
         Command::Show { pull } => {
-            let loaded = session::load(&client, &store, &pull.parse()?, None)?;
-            print_show(&mut out, &loaded)?;
+            let loaded = session::load(&client, &store, &pull.parse()?, Visiting::Peek)?;
+            print_show(&mut out, &loaded)
         }
         Command::Diff { pull, full } => {
-            let loaded = session::load(&client, &store, &pull.parse()?, None)?;
-            let patch = if full {
-                let mut sources = Vec::new();
-                session::fetch_sources(
-                    &client,
-                    &loaded.pull.reference.repo_slug(),
-                    &loaded.merge_base,
-                    &loaded.pull.head_sha,
-                    &loaded.files,
-                    |s| sources.push(s),
-                )?;
-                session::full_patch(&loaded.files, &sources)
-            } else {
-                crate::diffgen::patch_from_github(&loaded.files)
-            };
-            out.write_all(patch.as_bytes())?;
+            let loaded = session::load(&client, &store, &pull.parse()?, Visiting::Peek)?;
+            diff(&mut out, &client, &loaded, full)
         }
         Command::Files { pull } => {
-            let loaded = session::load(&client, &store, &pull.parse()?, None)?;
-            for file in &loaded.files {
-                writeln!(
-                    out,
-                    "{:?}\t+{}\t-{}\t{}\t{:?}",
-                    file.status,
-                    file.additions,
-                    file.deletions,
-                    file.path,
-                    loaded.file_viewed(file)
-                )?;
-            }
+            let loaded = session::load(&client, &store, &pull.parse()?, Visiting::Peek)?;
+            print_files(&mut out, &loaded)
         }
         Command::Comment { pull, at, message } => {
-            let reference: PullRef = pull.parse()?;
-            let draft = DraftComment {
-                id: 0,
-                path: at.path,
-                side: if at.side == "left" {
-                    Side::Left
-                } else {
-                    Side::Right
-                },
-                start_line: at.start,
-                line: at.line,
-                body: message,
-                reply_to: None,
-                created_at: Timestamp::now(),
-            };
-            let id = store.insert_draft(&reference, &draft)?;
-            writeln!(out, "added pending comment {id}")?;
+            let id = store.insert_draft(&pull.parse()?, &at.draft(message))?;
+            Ok(writeln!(out, "added pending comment {id}")?)
         }
-        Command::Drafts { pull } => {
-            let reference: PullRef = pull.parse()?;
-            for draft in store.drafts(&reference)? {
-                writeln!(
-                    out,
-                    "[{}] {}:{}{} ({:?})\n    {}",
-                    draft.id,
-                    draft.path,
-                    draft
-                        .start_line
-                        .map(|s| format!("{s}-"))
-                        .unwrap_or_default(),
-                    draft.line,
-                    draft.side,
-                    draft.body.replace('\n', "\n    ")
-                )?;
-            }
-        }
+        Command::Drafts { pull } => print_drafts(&mut out, &store.drafts(&pull.parse()?)?),
         Command::Submit {
             pull,
             approve,
@@ -216,34 +122,155 @@ pub fn run(command: Command) -> Result<()> {
             } else {
                 bail!("pass one of --approve, --comment or --request-changes");
             };
-            let reference: PullRef = pull.parse()?;
-            let loaded = session::load(&client, &store, &reference, None)?;
-            let drafts = store.drafts(&reference)?;
-            if drafts.is_empty() && message.trim().is_empty() && verdict != ReviewVerdict::Approve {
-                bail!("nothing to submit: no pending comments and no message");
-            }
-            let id = client.submit_review(
-                &reference,
-                &loaded.pull.head_sha,
-                verdict,
-                &message,
-                &drafts,
-            )?;
-            store.clear_drafts(&reference)?;
-            writeln!(out, "submitted review {id} with {} comments", drafts.len())?;
+            submit(&mut out, &client, &store, &pull.parse()?, verdict, &message)
         }
         Command::Seen { pull } => {
             let reference: PullRef = pull.parse()?;
-            let loaded = session::load(&client, &store, &reference, None)?;
+            let loaded = session::load(&client, &store, &reference, Visiting::Peek)?;
             store.mark_all_seen(&reference, &loaded.pull.head_sha)?;
-            writeln!(out, "marked {reference} as seen")?;
+            Ok(writeln!(out, "marked {reference} as seen")?)
         }
-        Command::Config { .. } => unreachable!(),
+        Command::Config { .. } => unreachable!("handled above, before authenticating"),
+    }
+}
+
+/// Needs neither a token nor the store, so that it works before either is
+/// set up.
+fn config(init: bool) -> Result<()> {
+    let path = crate::config::config_path();
+    if init {
+        let written = crate::config::write_default()?;
+        println!("wrote {}", written.display());
+        return Ok(());
+    }
+    println!(
+        "{}{}",
+        path.display(),
+        if path.exists() {
+            ""
+        } else {
+            " (not created yet; run `ogre config --init`)"
+        }
+    );
+    println!("themes: {}", crate::config::themes_dir().display());
+    if let Some(zed) = crate::zed::settings() {
+        println!("zed: light={:?} dark={:?}", zed.light, zed.dark);
     }
     Ok(())
 }
 
-fn print_show(out: &mut impl std::io::Write, loaded: &Loaded) -> Result<()> {
+fn list(out: &mut impl Write, client: &Client, store: &Store, repo: Option<&str>) -> Result<()> {
+    for section in inbox::fetch(client, store, repo)? {
+        if section.pulls.is_empty() {
+            continue;
+        }
+        writeln!(out, "{}", section.title)?;
+        for entry in &section.pulls {
+            let marker = if entry.unread { "*" } else { " " };
+            writeln!(
+                out,
+                "{marker} {:<32} {:<60} {} {}",
+                entry.pull.reference.to_string(),
+                truncate(&entry.pull.title, 60),
+                entry.pull.author,
+                relative(entry.pull.updated_at),
+            )?;
+        }
+        writeln!(out)?;
+    }
+    Ok(())
+}
+
+fn diff(out: &mut impl Write, client: &Client, loaded: &Loaded, full: bool) -> Result<()> {
+    let patch = if full {
+        let sources = session::fetch_sources(
+            client,
+            &loaded.pull.reference.repo_slug(),
+            &loaded.merge_base,
+            &loaded.pull.head_sha,
+            &loaded.files,
+        )?;
+        session::full_patch(&loaded.files, &sources)
+    } else {
+        crate::diffgen::patch_from_github(&loaded.files)
+    };
+    out.write_all(patch.as_bytes())?;
+    Ok(())
+}
+
+fn print_files(out: &mut impl Write, loaded: &Loaded) -> Result<()> {
+    for file in &loaded.files {
+        writeln!(
+            out,
+            "{:?}\t+{}\t-{}\t{}\t{:?}",
+            file.status,
+            file.additions,
+            file.deletions,
+            file.path,
+            loaded.file_viewed(file)
+        )?;
+    }
+    Ok(())
+}
+
+fn print_drafts(out: &mut impl Write, drafts: &[DraftComment]) -> Result<()> {
+    for draft in drafts {
+        writeln!(
+            out,
+            "[{}] {}:{}{} ({:?})\n    {}",
+            draft.id,
+            draft.path,
+            draft
+                .start_line
+                .map(|s| format!("{s}-"))
+                .unwrap_or_default(),
+            draft.line,
+            draft.side,
+            draft.body.replace('\n', "\n    ")
+        )?;
+    }
+    Ok(())
+}
+
+fn submit(
+    out: &mut impl Write,
+    client: &Client,
+    store: &Store,
+    reference: &PullRef,
+    verdict: ReviewVerdict,
+    message: &str,
+) -> Result<()> {
+    let loaded = session::load(client, store, reference, Visiting::Peek)?;
+    let drafts = store.drafts(reference)?;
+    if drafts.is_empty() && message.trim().is_empty() && verdict != ReviewVerdict::Approve {
+        bail!("nothing to submit: no pending comments and no message");
+    }
+    let id = client.submit_review(reference, &loaded.pull.head_sha, verdict, message, &drafts)?;
+    store.clear_drafts(reference)?;
+    writeln!(out, "submitted review {id} with {} comments", drafts.len())?;
+    Ok(())
+}
+
+impl CommentLocation {
+    fn draft(self, body: String) -> DraftComment {
+        DraftComment {
+            id: 0,
+            path: self.path,
+            side: if self.side == "left" {
+                Side::Left
+            } else {
+                Side::Right
+            },
+            start_line: self.start,
+            line: self.line,
+            body,
+            reply_to: None,
+            created_at: Timestamp::now(),
+        }
+    }
+}
+
+fn print_show(out: &mut impl Write, loaded: &Loaded) -> Result<()> {
     let pull = &loaded.pull;
     writeln!(out, "{} {}", pull.reference, pull.title)?;
     writeln!(
@@ -353,29 +380,179 @@ fn first_line(text: &str) -> String {
     truncate(text.lines().next().unwrap_or(""), 90)
 }
 
-fn truncate(text: &str, max: usize) -> String {
-    if text.chars().count() <= max {
-        return text.to_string();
-    }
-    let mut out: String = text.chars().take(max.saturating_sub(1)).collect();
-    out.push('…');
-    out
-}
-
-pub fn relative(at: Timestamp) -> String {
-    let seconds = Timestamp::now().duration_since(at).as_secs();
-    let (value, unit) = if seconds < 60 {
-        return "now".into();
-    } else if seconds < 3600 {
-        (seconds / 60, "m")
-    } else if seconds < 86_400 {
-        (seconds / 3600, "h")
-    } else if seconds < 86_400 * 30 {
-        (seconds / 86_400, "d")
-    } else if seconds < 86_400 * 365 {
-        (seconds / (86_400 * 30), "mo")
-    } else {
-        (seconds / (86_400 * 365), "y")
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::model::ReviewState;
+    use crate::testing::{
+        comment, commit, force_push, loaded, pull_request, review, thread, visit,
     };
-    format!("{value}{unit}")
+
+    #[test]
+    fn long_text_is_truncated_with_an_ellipsis() {
+        assert_eq!(truncate("short", 10), "short");
+        assert_eq!(truncate("exactly10!", 10), "exactly10!");
+        assert_eq!(truncate("more than ten", 10), "more than…");
+        assert_eq!(truncate("héllo wörld", 6), "héllo…");
+        assert_eq!(first_line("one\ntwo"), "one");
+        assert_eq!(first_line(""), "");
+    }
+
+    #[test]
+    fn arguments_parse() {
+        let cli = Cli::try_parse_from(["ogre", "o/r#1"]).unwrap();
+        assert_eq!(cli.pull.as_deref(), Some("o/r#1"));
+        assert!(cli.command.is_none());
+
+        let cli = Cli::try_parse_from([
+            "ogre", "comment", "o/r#1", "--path", "a.rs", "--line", "9", "--start", "7", "-m", "hi",
+        ])
+        .unwrap();
+        match cli.command {
+            Some(Command::Comment { pull, at, message }) => {
+                assert_eq!((pull.as_str(), message.as_str()), ("o/r#1", "hi"));
+                assert_eq!((at.path.as_str(), at.line, at.start), ("a.rs", 9, Some(7)));
+                assert_eq!(at.side, "right");
+            }
+            other => panic!("unexpected {other:?}"),
+        }
+
+        assert!(
+            Cli::try_parse_from([
+                "ogre", "comment", "o/r#1", "--path", "a", "--line", "1", "--side", "up", "-m", "x"
+            ])
+            .is_err()
+        );
+        assert!(
+            Cli::try_parse_from(["ogre", "submit", "o/r#1", "--approve", "--request-changes"])
+                .is_err()
+        );
+        assert!(
+            Cli::try_parse_from(["ogre", "submit", "o/r#1", "--comment", "--request-changes"])
+                .is_err()
+        );
+        assert!(Cli::try_parse_from(["ogre", "submit", "o/r#1", "--approve"]).is_ok());
+    }
+
+    fn shown(loaded: &Loaded) -> String {
+        let mut out = Vec::new();
+        print_show(&mut out, loaded).unwrap();
+        String::from_utf8(out).unwrap()
+    }
+
+    #[test]
+    fn show_prints_a_first_visit() {
+        let mut pull = pull_request();
+        pull.draft = true;
+        pull.commits = vec![commit("0123456789", None, 10)];
+        let text = shown(&loaded(pull, visit(None, None)));
+        assert!(text.starts_with("o/r#1 A pull request\n"));
+        assert!(text.contains("author wants to merge feature into main · Open (draft) · None"));
+        assert!(text.contains("0 files, +0 −0, 1 commits, 0 threads (0 unresolved)"));
+        assert!(text.contains("\nFirst visit\n"));
+        assert!(text.contains("commit   01234567 commit 0123456789 (author)"));
+        assert!(!text.contains("new since your last visit"));
+    }
+
+    #[test]
+    fn show_marks_where_new_activity_starts() {
+        let mut pull = pull_request();
+        pull.commits = vec![commit("aaaaaaaa", None, 10)];
+        pull.force_pushes = vec![force_push("1111111111", "2222222222", 200)];
+        pull.comments = vec![comment("other", 300)];
+        let mut resolved = thread("src/lib.rs", Some(4), vec![comment("other", 400)]);
+        resolved.resolved = true;
+        pull.threads = vec![
+            resolved,
+            thread("src/old.rs", None, vec![comment("other", 500)]),
+        ];
+        pull.reviews = vec![review(
+            "other",
+            ReviewState::Approved,
+            "ship it\nmore",
+            Some(600),
+        )];
+        let mut loaded = loaded(pull, visit(Some(100), Some("head")));
+        loaded.drafts = vec![DraftComment {
+            id: 1,
+            path: "a.rs".into(),
+            side: Side::Right,
+            start_line: None,
+            line: 1,
+            body: "x".into(),
+            reply_to: None,
+            created_at: Timestamp::now(),
+        }];
+        let text = shown(&loaded);
+        assert!(text.contains("Since your last visit ("));
+        assert!(text.contains("1 force-push, 1 new review, 3 new comments"));
+        assert!(text.contains("1 pending comment(s) in your draft review"));
+        assert!(text.contains("2 threads (1 unresolved)"));
+        let lines: Vec<&str> = text.lines().collect();
+        let divider = lines
+            .iter()
+            .position(|l| l.contains("new since your last visit"))
+            .unwrap();
+        assert!(lines[divider - 1].contains("commit   aaaaaaaa"));
+        assert!(lines[divider + 1].contains("force-push by author 1111111…→2222222…"));
+        assert!(lines[divider + 2].contains("comment  other: comment by other"));
+        assert!(lines[divider + 3].contains("resolved  src/lib.rs:4 other:"));
+        assert!(lines[divider + 4].contains("thread    src/old.rs:outdated other:"));
+        assert!(lines[divider + 5].contains("review   other Approved: ship it"));
+        assert_eq!(text.matches("new since your last visit").count(), 1);
+    }
+
+    #[test]
+    fn show_says_when_nothing_is_new() {
+        let text = shown(&loaded(pull_request(), visit(Some(100), Some("head"))));
+        assert!(text.contains("Nothing new since your last visit ("));
+    }
+
+    #[test]
+    fn files_are_listed_with_their_view_state() {
+        let mut loaded = loaded(pull_request(), visit(None, None));
+        let mut seen = crate::testing::file("src/a.rs", crate::model::FileStatus::Modified);
+        seen.additions = 3;
+        seen.deletions = 1;
+        let added = crate::testing::file("src/b.rs", crate::model::FileStatus::Added);
+        loaded.viewed = vec![crate::store::ViewedFile {
+            path: seen.path.clone(),
+            blob_sha: seen.blob_sha.clone(),
+        }];
+        loaded.files = vec![seen, added];
+        let mut out = Vec::new();
+        print_files(&mut out, &loaded).unwrap();
+        assert_eq!(
+            String::from_utf8(out).unwrap(),
+            "Modified\t+3\t-1\tsrc/a.rs\tViewed\nAdded\t+0\t-0\tsrc/b.rs\tUnviewed\n"
+        );
+    }
+
+    #[test]
+    fn comment_locations_become_drafts() {
+        let location = |side: &str, start| CommentLocation {
+            path: "a.rs".into(),
+            line: 9,
+            start,
+            side: side.into(),
+        };
+        let draft = location("left", Some(7)).draft("hi".into());
+        assert_eq!(
+            (draft.side, draft.start_line, draft.line),
+            (Side::Left, Some(7), 9)
+        );
+        assert_eq!((draft.body.as_str(), draft.reply_to), ("hi", None));
+        assert_eq!(location("right", None).draft("x".into()).side, Side::Right);
+
+        let mut out = Vec::new();
+        let mut multiline = location("right", Some(7)).draft("one\ntwo".into());
+        multiline.id = 4;
+        let mut single = location("left", None).draft("three".into());
+        single.id = 5;
+        print_drafts(&mut out, &[multiline, single]).unwrap();
+        assert_eq!(
+            String::from_utf8(out).unwrap(),
+            "[4] a.rs:7-9 (Right)\n    one\n    two\n[5] a.rs:9 (Left)\n    three\n"
+        );
+    }
 }

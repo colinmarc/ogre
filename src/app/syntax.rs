@@ -81,7 +81,7 @@ pub fn display_name(name: &str) -> &'static str {
 
 /// The text of one side of a file as far as the diff supplies it, and
 /// whether lines are missing because the diff only has excerpts.
-fn file_text(file: &DiffFile) -> (String, bool) {
+pub(super) fn file_text(file: &DiffFile) -> (String, bool) {
     let mut modified = Vec::new();
     let mut original = Vec::new();
     for (position, text) in file.source_lines() {

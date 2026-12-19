@@ -11,12 +11,11 @@ use gpui_kit::{
     Window, div, prelude::FluentBuilder as _, uniform_list,
 };
 
+use crate::format::{plural, relative};
 use crate::github::Client;
 use crate::inbox::{self, InboxEntry, InboxSection};
 use crate::model::{PullRef, PullState};
 use crate::store::Store;
-
-use super::format::relative;
 
 pub enum InboxEvent {
     Open(PullRef),
@@ -187,10 +186,7 @@ impl InboxView {
             .filter(|entry| entry.ignored)
             .count();
         cx.emit(InboxEvent::Notify(if self.show_ignored {
-            format!(
-                "Showing {ignored} ignored pull request{}",
-                if ignored == 1 { "" } else { "s" }
-            )
+            format!("Showing {ignored} ignored pull request{}", plural(ignored))
         } else {
             "Hiding ignored pull requests".into()
         }));

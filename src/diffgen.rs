@@ -337,4 +337,134 @@ mod tests {
         let patch = patch_from_contents(&modified("x.txt"), Some("a\nb"), Some("a\nc"));
         assert!(patch.contains("\\ No newline at end of file"));
     }
+
+    fn with_status(path: &str, status: FileStatus, previous: Option<&str>) -> ChangedFile {
+        ChangedFile {
+            previous_path: previous.map(str::to_string),
+            status,
+            patch: None,
+            additions: 0,
+            deletions: 0,
+            ..modified(path)
+        }
+    }
+
+    #[test]
+    fn headers_describe_the_kind_of_change() {
+        let header = |file: &ChangedFile| {
+            let mut patch = String::new();
+            write_header(&mut patch, file);
+            patch
+        };
+        assert_eq!(
+            header(&with_status("new.rs", FileStatus::Added, None)),
+            "diff --git a/new.rs b/new.rs\nnew file mode 100644\n--- /dev/null\n+++ b/new.rs\n"
+        );
+        assert_eq!(
+            header(&with_status("gone.rs", FileStatus::Removed, None)),
+            "diff --git a/gone.rs b/gone.rs\ndeleted file mode 100644\n--- a/gone.rs\n+++ /dev/null\n"
+        );
+        assert_eq!(
+            header(&with_status("to.rs", FileStatus::Renamed, Some("from.rs"))),
+            "diff --git a/from.rs b/to.rs\nrename from from.rs\nrename to to.rs\n--- a/from.rs\n+++ b/to.rs\n"
+        );
+        assert_eq!(
+            header(&with_status("to.rs", FileStatus::Copied, Some("from.rs"))),
+            "diff --git a/from.rs b/to.rs\ncopy from from.rs\ncopy to to.rs\n--- a/from.rs\n+++ b/to.rs\n"
+        );
+    }
+
+    #[test]
+    fn github_patches_without_hunks() {
+        let mut binary = with_status("a.png", FileStatus::Modified, None);
+        binary.additions = 1;
+        assert!(
+            patch_from_github(&[binary]).ends_with("Binary files a/a.png and b/a.png differ\n")
+        );
+
+        let renamed = with_status("to.rs", FileStatus::Renamed, Some("from.rs"));
+        assert!(!patch_from_github(&[renamed]).contains("Binary"));
+
+        let mode_only = with_status("script.sh", FileStatus::Modified, None);
+        assert!(!patch_from_github(&[mode_only]).contains("Binary"));
+
+        let mut unterminated = modified("a.rs");
+        unterminated.patch = Some("@@ -1 +1 @@\n-a\n+b".into());
+        let mut two = patch_from_github(&[unterminated, modified("b.rs")]);
+        assert!(two.contains("+b\ndiff --git a/b.rs b/b.rs\n"));
+        two.clear();
+    }
+
+    #[test]
+    fn added_and_removed_files_start_at_line_zero() {
+        let added = patch_from_contents(
+            &with_status("new.txt", FileStatus::Added, None),
+            None,
+            Some("a\nb\n"),
+        );
+        assert!(added.ends_with("@@ -0,0 +1,2 @@\n+a\n+b\n"));
+        let removed = patch_from_contents(
+            &with_status("old.txt", FileStatus::Removed, None),
+            Some("a\nb\n"),
+            None,
+        );
+        assert!(removed.ends_with("@@ -1,2 +0,0 @@\n-a\n-b\n"));
+    }
+
+    #[test]
+    fn identical_contents_render_only_a_header() {
+        let file = modified("x.txt");
+        let rendered = render_patch(&file, "same\n", "same\n", &[], None, false);
+        assert_eq!((rendered.additions, rendered.deletions), (0, 0));
+        assert!(!rendered.patch.contains("@@"));
+        assert!(change_groups("same\n", "same\n").is_empty());
+    }
+
+    #[test]
+    fn adjacent_changes_form_one_group() {
+        let groups = change_groups("a\nb\nc\nd\ne\n", "a\nB\nC\nd\nE\nf\n");
+        assert_eq!(groups.len(), 2);
+        assert_eq!(groups[0].old, vec!["b\n", "c\n"]);
+        assert_eq!(groups[0].new, vec!["B\n", "C\n"]);
+        assert_eq!(groups[1].old, vec!["e\n"]);
+        assert_eq!(groups[1].new, vec!["E\n", "f\n"]);
+    }
+
+    #[test]
+    fn upstream_lines_are_only_matched_as_often_as_they_changed() {
+        let old = "x\nkeep\nx\n";
+        let new = "y\nkeep\ny\n";
+        let groups = change_groups(old, new);
+        let upstream = change_groups("x\n", "y\n");
+        let noise = classify_noise(&groups, &upstream);
+        assert_eq!(noise.len(), 2);
+        assert!(noise[0].any());
+        assert_eq!(noise[0].count(), 2);
+        assert!(!noise[1].any());
+        assert_eq!(noise[1].count(), 0);
+    }
+
+    #[test]
+    fn a_patch_that_is_all_noise_hides_to_nothing() {
+        let old = "a\nb\n";
+        let new = "a\nB\n";
+        let groups = change_groups(old, new);
+        let noise = classify_noise(&groups, &change_groups("b\n", "B\n"));
+        let hidden = render_patch(&modified("x.txt"), old, new, &groups, Some(&noise), true);
+        assert_eq!((hidden.additions, hidden.deletions), (0, 0));
+        assert!(!hidden.patch.contains("@@"));
+        assert!(hidden.noise_old.is_empty() && hidden.noise_new.is_empty());
+    }
+
+    #[test]
+    fn noise_ranges_merge_consecutive_lines() {
+        let old = "a\nb\nc\nz\n";
+        let new = "a\nB\nC\nz\n";
+        let groups = change_groups(old, new);
+        let noise = classify_noise(&groups, &change_groups("b\nc\n", "B\nC\n"));
+        let shown = render_patch(&modified("x.txt"), old, new, &groups, Some(&noise), false);
+        assert_eq!(shown.noise_old, vec![2..4]);
+        assert_eq!(shown.noise_new, vec![2..4]);
+        assert_eq!((shown.additions, shown.deletions), (2, 2));
+    }
 }

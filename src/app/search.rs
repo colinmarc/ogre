@@ -239,3 +239,40 @@ impl Review {
         )
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn found(haystack: &str, needle: &str) -> Vec<Range<usize>> {
+        let mut out = Vec::new();
+        find_all(haystack, needle, &mut out);
+        out
+    }
+
+    #[test]
+    fn ascii_search_ignores_case() {
+        assert_eq!(found("Foo foo FOO", "foo"), vec![0..3, 4..7, 8..11]);
+        assert_eq!(found("Foo", "FOO"), vec![0..3]);
+        assert!(found("bar", "foo").is_empty());
+    }
+
+    #[test]
+    fn matches_do_not_overlap() {
+        assert_eq!(found("aaaa", "aa"), vec![0..2, 2..4]);
+    }
+
+    #[test]
+    fn offsets_are_bytes_into_the_original_line() {
+        assert_eq!(found("naïve Naïve", "ve"), vec![4..6, 11..13]);
+        assert_eq!(found("naïve Naïve", "ï"), vec![2..4, 9..11]);
+        assert!(found("naïve", "Ï").is_empty());
+    }
+
+    #[test]
+    fn results_are_appended() {
+        let mut out = found("xx", "x");
+        find_all("abc", "b", &mut out);
+        assert_eq!(out, vec![0..1, 1..2, 1..2]);
+    }
+}

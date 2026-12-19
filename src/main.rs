@@ -3,12 +3,15 @@ mod cache;
 mod cli;
 mod config;
 mod diffgen;
+mod format;
 mod github;
 mod inbox;
 mod lsp;
 mod model;
 mod session;
 mod store;
+#[cfg(test)]
+mod testing;
 mod zed;
 
 use clap::Parser as _;

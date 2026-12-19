@@ -71,3 +71,35 @@ pub fn fetch(client: &Client, store: &Store, repo: Option<&str>) -> Result<Vec<I
     }
     Ok(sections)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_default_inbox_has_three_sections_across_all_repos() {
+        let queries = queries(None);
+        let titles: Vec<&str> = queries.iter().map(|(title, _)| title.as_str()).collect();
+        assert_eq!(
+            titles,
+            ["Review requested", "Your pull requests", "Involved"]
+        );
+        for (_, query) in &queries {
+            assert!(query.starts_with("is:open is:pr "), "{query}");
+            assert!(query.ends_with(" archived:false"), "{query}");
+        }
+        assert!(queries[2].1.contains("-author:@me -review-requested:@me"));
+    }
+
+    #[test]
+    fn a_repo_inbox_is_scoped_and_lists_everything_else() {
+        let queries = queries(Some("o/r"));
+        assert_eq!(queries.len(), 4);
+        for (_, query) in &queries {
+            assert!(query.contains("repo:o/r"), "{query}");
+            assert!(!query.contains("archived:false"), "{query}");
+        }
+        assert_eq!(queries[3].0, "Open in o/r");
+        assert!(queries[3].1.ends_with("-involves:@me"));
+    }
+}

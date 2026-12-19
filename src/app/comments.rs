@@ -19,8 +19,8 @@ use gpui_kit::{
 };
 use jiff::Timestamp;
 
-use super::format::{absolute, relative};
 use super::review::{Review, ReviewEvent, diff_side};
+use crate::format::{absolute, relative};
 use crate::model::{DraftComment, Side, Thread};
 
 #[derive(Clone, Debug)]
@@ -40,6 +40,44 @@ pub enum EditorTarget {
     EditDraft {
         draft_id: i64,
     },
+}
+
+/// What saving an editor's contents does to the pending review.
+#[derive(Debug, PartialEq, Eq)]
+pub enum Edit {
+    Insert(DraftComment),
+    Rewrite { draft_id: i64, body: String },
+}
+
+impl EditorTarget {
+    /// The change to make when the editor is saved with `body` in it.
+    pub fn save(self, body: String) -> Edit {
+        let (path, side, start_line, line, reply_to) = match self {
+            EditorTarget::New {
+                path,
+                side,
+                start_line,
+                line,
+            } => (path, side, start_line, line, None),
+            EditorTarget::Reply {
+                thread_node_id,
+                path,
+                side,
+                line,
+            } => (path, side, None, line.unwrap_or(1), Some(thread_node_id)),
+            EditorTarget::EditDraft { draft_id } => return Edit::Rewrite { draft_id, body },
+        };
+        Edit::Insert(DraftComment {
+            id: 0,
+            path,
+            side,
+            start_line,
+            line,
+            body,
+            reply_to,
+            created_at: Timestamp::now(),
+        })
+    }
 }
 
 pub struct CommentEditor {
@@ -141,7 +179,7 @@ impl AnnotationModel {
                 .and_then(|loaded| loaded.visit.previous_opened_at),
             busy: review.busy_threads.clone(),
             submitting: review.submitting,
-            anchors: if review.revision.is_none() {
+            anchors: if review.shown.is_none() {
                 Anchors::All
             } else if review.revision_shows_head() {
                 Anchors::HeadOnly
@@ -215,7 +253,7 @@ impl AnnotationModel {
         cx: &mut App,
     ) -> AnyElement {
         let id = annotation.id().to_string();
-        let (_, file_name) = super::format::split_path(annotation.path());
+        let (_, file_name) = crate::format::split_path(annotation.path());
         let location = annotation
             .position()
             .map(|p| format!("{file_name}:{}", p.line()))
@@ -663,50 +701,12 @@ impl Review {
             return;
         }
         let mut drafts = (*self.drafts).clone();
-        let result = match editor.target {
-            EditorTarget::New {
-                path,
-                side,
-                start_line,
-                line,
-            } => {
-                let mut draft = DraftComment {
-                    id: 0,
-                    path,
-                    side,
-                    start_line,
-                    line,
-                    body,
-                    reply_to: None,
-                    created_at: Timestamp::now(),
-                };
-                self.store.insert_draft(&self.reference, &draft).map(|id| {
-                    draft.id = id;
-                    drafts.push(draft);
-                })
-            }
-            EditorTarget::Reply {
-                thread_node_id,
-                path,
-                side,
-                line,
-            } => {
-                let mut draft = DraftComment {
-                    id: 0,
-                    path,
-                    side,
-                    start_line: None,
-                    line: line.unwrap_or(1),
-                    body,
-                    reply_to: Some(thread_node_id),
-                    created_at: Timestamp::now(),
-                };
-                self.store.insert_draft(&self.reference, &draft).map(|id| {
-                    draft.id = id;
-                    drafts.push(draft);
-                })
-            }
-            EditorTarget::EditDraft { draft_id } => {
+        let result = match editor.target.save(body) {
+            Edit::Insert(mut draft) => self.store.insert_draft(&self.reference, &draft).map(|id| {
+                draft.id = id;
+                drafts.push(draft);
+            }),
+            Edit::Rewrite { draft_id, body } => {
                 self.store.update_draft_body(draft_id, &body).map(|()| {
                     if let Some(draft) = drafts.iter_mut().find(|d| d.id == draft_id) {
                         draft.body = body;
@@ -747,36 +747,28 @@ impl Review {
     }
 
     pub fn set_thread_resolved(&mut self, node_id: String, resolved: bool, cx: &mut Context<Self>) {
-        let mut busy = (*self.busy_threads).clone();
-        busy.insert(node_id.clone());
-        self.busy_threads = Arc::new(busy);
+        Arc::make_mut(&mut self.busy_threads).insert(node_id.clone());
         cx.notify();
         let client = self.client.clone();
-        cx.spawn(async move |this, cx| {
-            let result = {
-                let node_id = node_id.clone();
-                cx.background_spawn(async move { client.set_thread_resolved(&node_id, resolved) })
-                    .await
-            };
-            let _ = this.update(cx, |this, cx| {
-                let mut busy = (*this.busy_threads).clone();
-                busy.remove(&node_id);
-                this.busy_threads = Arc::new(busy);
+        let thread = node_id.clone();
+        self.in_background(
+            cx,
+            move || client.set_thread_resolved(&thread, resolved),
+            move |this, result, cx| {
+                Arc::make_mut(&mut this.busy_threads).remove(&node_id);
                 match result {
                     Ok(()) => {
-                        let mut threads = (*this.threads).clone();
+                        let threads = Arc::make_mut(&mut this.threads);
                         if let Some(thread) = threads.iter_mut().find(|t| t.node_id == node_id) {
                             thread.resolved = resolved;
                         }
-                        this.threads = Arc::new(threads);
                     }
                     Err(error) => cx.emit(ReviewEvent::Notify(format!(
                         "Couldn't update thread: {error}"
                     ))),
                 }
-                cx.notify();
-            });
-        })
+            },
+        )
         .detach();
     }
 }
@@ -902,4 +894,58 @@ fn initials_avatar(initial: String, color: gpui_kit::Hsla) -> AnyElement {
 
 pub fn kbd(stroke: &'static str) -> Kbd {
     Kbd::new(gpui_kit::Keystroke::parse(stroke).expect("valid keystroke"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_new_comment_becomes_a_draft_on_its_lines() {
+        let target = EditorTarget::New {
+            path: "src/lib.rs".into(),
+            side: Side::Left,
+            start_line: Some(3),
+            line: 5,
+        };
+        let Edit::Insert(draft) = target.save("nit".into()) else {
+            panic!("expected a new draft");
+        };
+        assert_eq!(
+            (draft.path.as_str(), draft.side),
+            ("src/lib.rs", Side::Left)
+        );
+        assert_eq!((draft.start_line, draft.line), (Some(3), 5));
+        assert_eq!((draft.body.as_str(), draft.reply_to), ("nit", None));
+    }
+
+    #[test]
+    fn a_reply_becomes_a_draft_on_its_thread() {
+        let reply = |line| EditorTarget::Reply {
+            thread_node_id: "thread-1".into(),
+            path: "src/lib.rs".into(),
+            side: Side::Right,
+            line,
+        };
+        let Edit::Insert(draft) = reply(Some(9)).save("agreed".into()) else {
+            panic!("expected a new draft");
+        };
+        assert_eq!(draft.reply_to.as_deref(), Some("thread-1"));
+        assert_eq!((draft.start_line, draft.line), (None, 9));
+        let Edit::Insert(outdated) = reply(None).save("agreed".into()) else {
+            panic!("expected a new draft");
+        };
+        assert_eq!(outdated.line, 1);
+    }
+
+    #[test]
+    fn editing_a_draft_rewrites_its_body() {
+        assert_eq!(
+            EditorTarget::EditDraft { draft_id: 7 }.save("better".into()),
+            Edit::Rewrite {
+                draft_id: 7,
+                body: "better".into()
+            }
+        );
+    }
 }

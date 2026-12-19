@@ -196,7 +196,7 @@ pub fn open(
         let entries = files
             .into_iter()
             .map(|path| {
-                let (directory, name) = super::format::split_path(&path);
+                let (directory, name) = crate::format::split_path(&path);
                 Entry {
                     label: SharedString::from(name.to_string()),
                     detail: (!directory.is_empty())

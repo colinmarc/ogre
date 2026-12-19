@@ -287,4 +287,83 @@ mod tests {
         assert!("zed".parse::<PullRef>().is_err());
         Ok(())
     }
+
+    #[test]
+    fn pull_references_tolerate_other_spellings() -> anyhow::Result<()> {
+        let expected = PullRef {
+            owner: "o".into(),
+            repo: "r".into(),
+            number: 7,
+        };
+        for text in [
+            "  o/r#7  ",
+            "github.com/o/r/pull/7",
+            "http://github.com/o/r/pull/7?diff=split",
+            "o/r.git#7",
+        ] {
+            assert_eq!(text.parse::<PullRef>()?, expected, "{text}");
+        }
+        for text in ["o/r", "r#7", "o/r#seven", "o/r/pull/", ""] {
+            assert!(text.parse::<PullRef>().is_err(), "{text}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn pull_references_display_and_round_trip() -> anyhow::Result<()> {
+        let reference = PullRef {
+            owner: "o".into(),
+            repo: "r".into(),
+            number: 7,
+        };
+        assert_eq!(reference.to_string(), "o/r#7");
+        assert_eq!(reference.repo_slug(), "o/r");
+        assert_eq!(reference.to_string().parse::<PullRef>()?, reference);
+        Ok(())
+    }
+
+    #[test]
+    fn files_without_a_patch_are_binary_unless_renamed() {
+        let mut file = ChangedFile {
+            path: "a.png".into(),
+            previous_path: None,
+            status: FileStatus::Modified,
+            additions: 0,
+            deletions: 0,
+            blob_sha: String::new(),
+            patch: None,
+        };
+        assert!(file.is_binary());
+        file.status = FileStatus::Renamed;
+        assert!(!file.is_binary());
+        file.status = FileStatus::Modified;
+        file.patch = Some(String::new());
+        assert!(!file.is_binary());
+    }
+
+    #[test]
+    fn api_names() {
+        assert_eq!(Side::Left.api_name(), "LEFT");
+        assert_eq!(Side::Right.api_name(), "RIGHT");
+        assert_eq!(ReviewVerdict::Approve.api_event(), "APPROVE");
+        assert_eq!(ReviewVerdict::Comment.api_event(), "COMMENT");
+        assert_eq!(ReviewVerdict::RequestChanges.api_event(), "REQUEST_CHANGES");
+        assert_eq!(ReviewVerdict::default(), ReviewVerdict::Comment);
+    }
+
+    #[test]
+    fn short_shas_never_overrun() {
+        let mut commit = Commit {
+            sha: "0123456789abcdef".into(),
+            parent: None,
+            headline: String::new(),
+            message: String::new(),
+            author: String::new(),
+            author_avatar: None,
+            date: Timestamp::UNIX_EPOCH,
+        };
+        assert_eq!(commit.short_sha(), "01234567");
+        commit.sha = "abc".into();
+        assert_eq!(commit.short_sha(), "abc");
+    }
 }

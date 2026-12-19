@@ -1,6 +1,6 @@
 use std::time::Duration;
 
-use gpui_kit::component::{ActiveTheme as _, h_flex};
+use gpui_kit::component::{ActiveTheme as _, h_flex, v_flex};
 use gpui_kit::{
     Animation, AnimationExt as _, AnyElement, App, IntoElement, ParentElement as _, Pixels,
     SharedString, Styled as _, div,
@@ -32,4 +32,21 @@ pub fn small(id: &str, cx: &App) -> AnyElement {
 
 pub fn large(id: &str, cx: &App) -> AnyElement {
     dots(id, gpui_kit::px(7.), cx)
+}
+
+/// A centred spinner with a line of text under it, filling its container.
+pub fn placeholder(id: &str, label: String, cx: &App) -> AnyElement {
+    v_flex()
+        .size_full()
+        .items_center()
+        .justify_center()
+        .gap_4()
+        .child(large(id, cx))
+        .child(
+            div()
+                .text_sm()
+                .text_color(cx.theme().muted_foreground)
+                .child(label),
+        )
+        .into_any_element()
 }

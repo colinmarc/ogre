@@ -2,7 +2,6 @@ mod comments;
 mod conversation;
 mod dock;
 mod files;
-mod format;
 mod header;
 mod http;
 mod inbox_view;
@@ -10,6 +9,7 @@ mod loading;
 mod lsp_view;
 mod menus;
 mod palette;
+mod peek;
 mod review;
 mod revisions;
 mod search;
@@ -29,73 +29,89 @@ use crate::store::Store;
 
 pub use workspace::Workspace;
 
-gpui_kit::actions!(
-    ogre,
-    [
-        Quit,
-        CommandPalette,
-        ToggleSidebar,
-        ToggleZen,
-        ShowInbox,
-        ShowFiles,
-        ShowConversation,
-        NextFile,
-        PreviousFile,
-        NextChange,
-        PreviousChange,
-        NextThread,
-        PreviousThread,
-        ToggleViewed,
-        CommentOnSelection,
-        SplitMode,
-        UnifiedMode,
-        ToggleWrap,
-        ToggleLineNumbers,
-        ExpandContext,
-        CollapseContext,
-        Refresh,
-        SubmitReview,
-        MarkAllSeen,
-        OpenInBrowser,
-        CopyPullUrl,
-        GoToDefinition,
-        FindReferences,
-        ShowHover,
-        ClosePeek,
-        Back,
-        FocusDiff,
-        Escape,
-        ToggleHeader,
-        LightAppearance,
-        DarkAppearance,
-        SystemAppearance,
-        StartLanguageServer,
-        InlineWords,
-        InlineCharacters,
-        InlineLines,
-        ContextThree,
-        ContextTen,
-        ContextAll,
-        ToggleSinceLastVisit,
-        ListUp,
-        ListDown,
-        ListConfirm,
-        MarkInboxRead,
-        CloseReview,
-        OpenConfig,
-        SubmitApprove,
-        SubmitRequestChanges,
-        ShowCommits,
-        NextCommit,
-        PreviousCommit,
-        Find,
-        DiscardReview,
-        IgnorePull,
-        ToggleIgnoredPulls,
-        ToggleRebased,
-        ToggleMarkdownPreview,
-    ]
-);
+/// Declares every action once, along with the name it goes by in the `[keys]`
+/// section of the config file.
+macro_rules! ogre_actions {
+    ($($action:ident => $name:literal),* $(,)?) => {
+        gpui_kit::actions!(ogre, [$($action),*]);
+
+        /// Each action's type name and config name.
+        #[cfg(test)]
+        const ACTIONS: &[(&str, &str)] = &[$((stringify!($action), $name)),*];
+
+        pub fn action_named(name: &str) -> Option<Box<dyn gpui_kit::Action>> {
+            match name {
+                $($name => Some(Box::new($action)),)*
+                _ => None,
+            }
+        }
+    };
+}
+
+ogre_actions! {
+    Quit => "quit",
+    CommandPalette => "command_palette",
+    ToggleSidebar => "toggle_sidebar",
+    ToggleZen => "toggle_zen",
+    ShowInbox => "show_inbox",
+    ShowFiles => "show_files",
+    ShowConversation => "show_conversation",
+    ShowCommits => "show_commits",
+    NextFile => "next_file",
+    PreviousFile => "previous_file",
+    NextChange => "next_change",
+    PreviousChange => "previous_change",
+    NextThread => "next_thread",
+    PreviousThread => "previous_thread",
+    NextCommit => "next_commit",
+    PreviousCommit => "previous_commit",
+    ToggleViewed => "toggle_viewed",
+    CommentOnSelection => "comment_on_selection",
+    SplitMode => "split_mode",
+    UnifiedMode => "unified_mode",
+    ToggleWrap => "toggle_wrap",
+    ToggleLineNumbers => "toggle_line_numbers",
+    ToggleHeader => "toggle_header",
+    ToggleMarkdownPreview => "toggle_markdown_preview",
+    ExpandContext => "expand_context",
+    CollapseContext => "collapse_context",
+    ContextThree => "context_three",
+    ContextTen => "context_ten",
+    ContextAll => "context_all",
+    InlineWords => "inline_words",
+    InlineCharacters => "inline_characters",
+    InlineLines => "inline_lines",
+    Refresh => "refresh",
+    Find => "find",
+    SubmitReview => "submit_review",
+    SubmitApprove => "submit_approve",
+    SubmitRequestChanges => "submit_request_changes",
+    DiscardReview => "discard_review",
+    MarkAllSeen => "mark_all_seen",
+    MarkInboxRead => "mark_inbox_read",
+    IgnorePull => "ignore_pull",
+    ToggleIgnoredPulls => "toggle_ignored_pulls",
+    ToggleSinceLastVisit => "toggle_since_last_visit",
+    ToggleRebased => "toggle_rebased",
+    OpenInBrowser => "open_in_browser",
+    CopyPullUrl => "copy_pull_url",
+    StartLanguageServer => "start_language_server",
+    GoToDefinition => "go_to_definition",
+    FindReferences => "find_references",
+    ShowHover => "show_hover",
+    ClosePeek => "close_peek",
+    Back => "back",
+    FocusDiff => "focus_diff",
+    Escape => "escape",
+    CloseReview => "close_review",
+    OpenConfig => "open_config",
+    LightAppearance => "light_appearance",
+    DarkAppearance => "dark_appearance",
+    SystemAppearance => "system_appearance",
+    ListUp => "list_up",
+    ListDown => "list_down",
+    ListConfirm => "list_confirm",
+}
 
 pub const CONTEXT: &str = "Ogre";
 const SUBMIT_CONTEXT: &str = "Ogre || OgreSubmit";
@@ -223,76 +239,6 @@ const LIST_KEYS: &[(&str, &str)] = &[
     ("backspace", "ignore_pull"),
 ];
 
-macro_rules! action_table {
-    ($($name:literal => $action:ident),* $(,)?) => {
-        pub fn action_named(name: &str) -> Option<Box<dyn gpui_kit::Action>> {
-            match name {
-                $($name => Some(Box::new($action)),)*
-                _ => None,
-            }
-        }
-    };
-}
-
-action_table! {
-    "quit" => Quit,
-    "command_palette" => CommandPalette,
-    "toggle_sidebar" => ToggleSidebar,
-    "toggle_zen" => ToggleZen,
-    "show_inbox" => ShowInbox,
-    "show_files" => ShowFiles,
-    "show_conversation" => ShowConversation,
-    "next_file" => NextFile,
-    "previous_file" => PreviousFile,
-    "next_change" => NextChange,
-    "previous_change" => PreviousChange,
-    "next_thread" => NextThread,
-    "previous_thread" => PreviousThread,
-    "toggle_viewed" => ToggleViewed,
-    "comment_on_selection" => CommentOnSelection,
-    "split_mode" => SplitMode,
-    "unified_mode" => UnifiedMode,
-    "toggle_wrap" => ToggleWrap,
-    "toggle_line_numbers" => ToggleLineNumbers,
-    "expand_context" => ExpandContext,
-    "collapse_context" => CollapseContext,
-    "refresh" => Refresh,
-    "submit_review" => SubmitReview,
-    "submit_approve" => SubmitApprove,
-    "submit_request_changes" => SubmitRequestChanges,
-    "mark_all_seen" => MarkAllSeen,
-    "mark_inbox_read" => MarkInboxRead,
-    "open_in_browser" => OpenInBrowser,
-    "copy_pull_url" => CopyPullUrl,
-    "go_to_definition" => GoToDefinition,
-    "find_references" => FindReferences,
-    "show_hover" => ShowHover,
-    "close_peek" => ClosePeek,
-    "back" => Back,
-    "focus_diff" => FocusDiff,
-    "escape" => Escape,
-    "close_review" => CloseReview,
-    "open_config" => OpenConfig,
-    "toggle_header" => ToggleHeader,
-    "light_appearance" => LightAppearance,
-    "dark_appearance" => DarkAppearance,
-    "system_appearance" => SystemAppearance,
-    "start_language_server" => StartLanguageServer,
-    "toggle_since_last_visit" => ToggleSinceLastVisit,
-    "show_commits" => ShowCommits,
-    "find" => Find,
-    "ignore_pull" => IgnorePull,
-    "toggle_rebased" => ToggleRebased,
-    "toggle_markdown_preview" => ToggleMarkdownPreview,
-    "toggle_ignored_pulls" => ToggleIgnoredPulls,
-    "discard_review" => DiscardReview,
-    "next_commit" => NextCommit,
-    "previous_commit" => PreviousCommit,
-    "list_up" => ListUp,
-    "list_down" => ListDown,
-    "list_confirm" => ListConfirm,
-}
-
 fn keystroke_context(keystroke: &str) -> &'static str {
     let last = keystroke.split(' ').next_back().unwrap_or(keystroke);
     let has_modifier = ["cmd-", "ctrl-", "alt-", "primary-", "secondary-"]
@@ -399,4 +345,76 @@ pub fn run(client: Client, store: Store, config: crate::config::Config, initial:
         .detach_and_log_err(cx);
         cx.activate(true);
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::HashSet;
+
+    use super::*;
+
+    fn snake_case(name: &str) -> String {
+        let mut out = String::new();
+        for c in name.chars() {
+            if c.is_uppercase() && !out.is_empty() {
+                out.push('_');
+            }
+            out.extend(c.to_lowercase());
+        }
+        out
+    }
+
+    #[test]
+    fn actions_are_named_after_their_type() {
+        for (action, name) in ACTIONS {
+            assert_eq!(snake_case(action), *name);
+        }
+    }
+
+    #[test]
+    fn every_action_can_be_bound_by_name() {
+        let names: HashSet<&str> = ACTIONS.iter().map(|(_, name)| *name).collect();
+        assert_eq!(names.len(), ACTIONS.len(), "duplicate action name");
+        for name in &names {
+            assert!(action_named(name).is_some(), "{name}");
+        }
+        assert!(action_named("no_such_action").is_none());
+        assert!(action_named("").is_none());
+    }
+
+    #[test]
+    fn default_keys_name_real_actions() {
+        for (keystroke, name) in DEFAULT_KEYS.iter().chain(LIST_KEYS) {
+            assert!(
+                action_named(name).is_some(),
+                "{keystroke} is bound to {name}"
+            );
+        }
+    }
+
+    #[test]
+    fn default_keys_are_bound_once() {
+        let mut seen = HashSet::new();
+        for (keystroke, _) in DEFAULT_KEYS {
+            assert!(seen.insert(keystroke), "{keystroke} is bound twice");
+        }
+    }
+
+    #[test]
+    fn bare_keys_are_ignored_while_typing() {
+        for keystroke in ["n", "]", "shift-n", "}", "g d"] {
+            assert_eq!(keystroke_context(keystroke), TYPING, "{keystroke}");
+        }
+        for keystroke in [
+            "cmd-k",
+            "ctrl-shift-p",
+            "primary-[",
+            "escape",
+            "f12",
+            "shift-f12",
+            "alt-x",
+        ] {
+            assert_eq!(keystroke_context(keystroke), CONTEXT, "{keystroke}");
+        }
+    }
 }

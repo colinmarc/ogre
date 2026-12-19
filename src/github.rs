@@ -169,133 +169,13 @@ impl Client {
             "number": reference.number,
         });
         let data = self.graphql(&expand(PULL_QUERY), variables)?;
-        let viewer = str_at(&data, "/viewer/login").to_string();
-        let viewer_avatar = avatar_at(&data, "/viewer/avatarUrl");
         let pr = data
             .pointer("/repository/pullRequest")
             .filter(|v| !v.is_null())
             .ok_or_else(|| anyhow!("{reference} not found"))?;
-
-        let mut commits = Vec::new();
-        for node in self.paginate(pr, "commits", reference, COMMITS_PAGE)? {
-            let commit = &node["commit"];
-            commits.push(Commit {
-                sha: str_at(commit, "/oid").to_string(),
-                parent: commit
-                    .pointer("/parents/nodes/0/oid")
-                    .and_then(Value::as_str)
-                    .map(str::to_string),
-                headline: str_at(commit, "/messageHeadline").to_string(),
-                message: str_at(commit, "/message").to_string(),
-                author: commit
-                    .pointer("/author/user/login")
-                    .and_then(Value::as_str)
-                    .or_else(|| commit.pointer("/author/name").and_then(Value::as_str))
-                    .unwrap_or("unknown")
-                    .to_string(),
-                author_avatar: avatar_at(commit, "/author/user/avatarUrl"),
-                date: timestamp_at(commit, "/committedDate")?,
-            });
-        }
-
-        let mut reviews = Vec::new();
-        for node in array_at(pr, "/reviews/nodes") {
-            reviews.push(Review {
-                id: node["databaseId"].as_u64().unwrap_or_default(),
-                author: str_at(node, "/author/login").to_string(),
-                author_avatar: avatar_at(node, "/author/avatarUrl"),
-                state: parse_review_state(str_at(node, "/state")),
-                body: str_at(node, "/body").to_string(),
-                submitted_at: optional_timestamp_at(node, "/submittedAt")?,
-                commit_sha: node
-                    .pointer("/commit/oid")
-                    .and_then(Value::as_str)
-                    .map(str::to_string),
-            });
-        }
-
-        let mut threads = Vec::new();
-        for node in self.paginate(pr, "reviewThreads", reference, THREADS_PAGE)? {
-            let mut comments = Vec::new();
-            for comment in array_at(&node, "/comments/nodes") {
-                comments.push(parse_comment(comment)?);
-            }
-            threads.push(Thread {
-                node_id: str_at(&node, "/id").to_string(),
-                path: str_at(&node, "/path").to_string(),
-                line: node["line"].as_u64(),
-                original_line: node["originalLine"].as_u64(),
-                start_line: node["startLine"].as_u64(),
-                side: parse_side(str_at(&node, "/diffSide")),
-                resolved: node["isResolved"].as_bool().unwrap_or(false),
-                outdated: node["isOutdated"].as_bool().unwrap_or(false),
-                comments,
-            });
-        }
-
-        let mut comments = Vec::new();
-        for node in array_at(pr, "/comments/nodes") {
-            comments.push(parse_comment(node)?);
-        }
-
-        let mut force_pushes = Vec::new();
-        for node in array_at(pr, "/timelineItems/nodes") {
-            if str_at(node, "/__typename") != "HeadRefForcePushedEvent" {
-                continue;
-            }
-            force_pushes.push(ForcePush {
-                actor: str_at(node, "/actor/login").to_string(),
-                at: timestamp_at(node, "/createdAt")?,
-                before: str_at(node, "/beforeCommit/oid").to_string(),
-                after: str_at(node, "/afterCommit/oid").to_string(),
-            });
-        }
-
-        let labels = array_at(pr, "/labels/nodes")
-            .iter()
-            .map(|node| Label {
-                name: str_at(node, "/name").to_string(),
-                color: str_at(node, "/color").to_string(),
-            })
-            .collect();
-
-        Ok(PullRequest {
-            reference: reference.clone(),
-            node_id: str_at(pr, "/id").to_string(),
-            title: str_at(pr, "/title").to_string(),
-            body: str_at(pr, "/body").to_string(),
-            author: str_at(pr, "/author/login").to_string(),
-            author_avatar: avatar_at(pr, "/author/avatarUrl"),
-            state: parse_state(str_at(pr, "/state")),
-            draft: pr["isDraft"].as_bool().unwrap_or(false),
-            created_at: timestamp_at(pr, "/createdAt")?,
-            updated_at: timestamp_at(pr, "/updatedAt")?,
-            url: str_at(pr, "/url").to_string(),
-            base_ref: str_at(pr, "/baseRefName").to_string(),
-            base_sha: str_at(pr, "/baseRefOid").to_string(),
-            head_ref: str_at(pr, "/headRefName").to_string(),
-            head_sha: str_at(pr, "/headRefOid").to_string(),
-            head_repo: pr
-                .pointer("/headRepository/nameWithOwner")
-                .and_then(Value::as_str)
-                .map(str::to_string),
-            additions: pr["additions"].as_u64().unwrap_or(0),
-            deletions: pr["deletions"].as_u64().unwrap_or(0),
-            review_decision: match str_at(pr, "/reviewDecision") {
-                "APPROVED" => ReviewDecision::Approved,
-                "CHANGES_REQUESTED" => ReviewDecision::ChangesRequested,
-                "REVIEW_REQUIRED" => ReviewDecision::ReviewRequired,
-                _ => ReviewDecision::None,
-            },
-            labels,
-            commits,
-            reviews,
-            threads,
-            comments,
-            force_pushes,
-            viewer,
-            viewer_avatar,
-        })
+        let commits = self.paginate(pr, "commits", reference, COMMITS_PAGE)?;
+        let threads = self.paginate(pr, "reviewThreads", reference, THREADS_PAGE)?;
+        parse_pull_request(reference, &data, pr, &commits, &threads)
     }
 
     fn paginate(
@@ -396,27 +276,7 @@ impl Client {
         body: &str,
         drafts: &[DraftComment],
     ) -> Result<u64> {
-        let mut comments = Vec::new();
-        let mut replies = Vec::new();
-        for draft in drafts {
-            if draft.reply_to.is_some() {
-                replies.push(draft);
-                continue;
-            }
-            let mut comment = json!({
-                "path": draft.path,
-                "body": draft.body,
-                "line": draft.line,
-                "side": draft.side.api_name(),
-            });
-            if let Some(start) = draft.start_line
-                && start < draft.line
-            {
-                comment["start_line"] = json!(start);
-                comment["start_side"] = json!(draft.side.api_name());
-            }
-            comments.push(comment);
-        }
+        let (comments, replies) = review_comments(drafts);
         let url = format!(
             "/repos/{}/{}/pulls/{}/reviews",
             reference.owner, reference.repo, reference.number
@@ -503,6 +363,153 @@ pub struct Comparison {
     pub files: Vec<ChangedFile>,
 }
 
+/// Reads a pull request out of the response to `PULL_QUERY`. Commits and
+/// review threads are passed separately, as they may span several pages.
+fn parse_pull_request(
+    reference: &PullRef,
+    data: &Value,
+    pr: &Value,
+    commits: &[Value],
+    threads: &[Value],
+) -> Result<PullRequest> {
+    Ok(PullRequest {
+        reference: reference.clone(),
+        node_id: str_at(pr, "/id").to_string(),
+        title: str_at(pr, "/title").to_string(),
+        body: str_at(pr, "/body").to_string(),
+        author: str_at(pr, "/author/login").to_string(),
+        author_avatar: avatar_at(pr, "/author/avatarUrl"),
+        state: parse_state(str_at(pr, "/state")),
+        draft: pr["isDraft"].as_bool().unwrap_or(false),
+        created_at: timestamp_at(pr, "/createdAt")?,
+        updated_at: timestamp_at(pr, "/updatedAt")?,
+        url: str_at(pr, "/url").to_string(),
+        base_ref: str_at(pr, "/baseRefName").to_string(),
+        base_sha: str_at(pr, "/baseRefOid").to_string(),
+        head_ref: str_at(pr, "/headRefName").to_string(),
+        head_sha: str_at(pr, "/headRefOid").to_string(),
+        head_repo: optional_str_at(pr, "/headRepository/nameWithOwner"),
+        additions: pr["additions"].as_u64().unwrap_or(0),
+        deletions: pr["deletions"].as_u64().unwrap_or(0),
+        review_decision: parse_review_decision(str_at(pr, "/reviewDecision")),
+        labels: array_at(pr, "/labels/nodes")
+            .iter()
+            .map(|node| Label {
+                name: str_at(node, "/name").to_string(),
+                color: str_at(node, "/color").to_string(),
+            })
+            .collect(),
+        commits: commits
+            .iter()
+            .map(|node| parse_commit(&node["commit"]))
+            .collect::<Result<_>>()?,
+        reviews: array_at(pr, "/reviews/nodes")
+            .iter()
+            .map(parse_review)
+            .collect::<Result<_>>()?,
+        threads: threads.iter().map(parse_thread).collect::<Result<_>>()?,
+        comments: array_at(pr, "/comments/nodes")
+            .iter()
+            .map(parse_comment)
+            .collect::<Result<_>>()?,
+        force_pushes: array_at(pr, "/timelineItems/nodes")
+            .iter()
+            .filter(|node| str_at(node, "/__typename") == "HeadRefForcePushedEvent")
+            .map(parse_force_push)
+            .collect::<Result<_>>()?,
+        viewer: str_at(data, "/viewer/login").to_string(),
+        viewer_avatar: avatar_at(data, "/viewer/avatarUrl"),
+    })
+}
+
+fn parse_commit(commit: &Value) -> Result<Commit> {
+    Ok(Commit {
+        sha: str_at(commit, "/oid").to_string(),
+        parent: optional_str_at(commit, "/parents/nodes/0/oid"),
+        headline: str_at(commit, "/messageHeadline").to_string(),
+        message: str_at(commit, "/message").to_string(),
+        author: optional_str_at(commit, "/author/user/login")
+            .or_else(|| optional_str_at(commit, "/author/name"))
+            .unwrap_or_else(|| "unknown".to_string()),
+        author_avatar: avatar_at(commit, "/author/user/avatarUrl"),
+        date: timestamp_at(commit, "/committedDate")?,
+    })
+}
+
+fn parse_review(node: &Value) -> Result<Review> {
+    Ok(Review {
+        id: node["databaseId"].as_u64().unwrap_or_default(),
+        author: str_at(node, "/author/login").to_string(),
+        author_avatar: avatar_at(node, "/author/avatarUrl"),
+        state: parse_review_state(str_at(node, "/state")),
+        body: str_at(node, "/body").to_string(),
+        submitted_at: optional_timestamp_at(node, "/submittedAt")?,
+        commit_sha: optional_str_at(node, "/commit/oid"),
+    })
+}
+
+fn parse_thread(node: &Value) -> Result<Thread> {
+    Ok(Thread {
+        node_id: str_at(node, "/id").to_string(),
+        path: str_at(node, "/path").to_string(),
+        line: node["line"].as_u64(),
+        original_line: node["originalLine"].as_u64(),
+        start_line: node["startLine"].as_u64(),
+        side: parse_side(str_at(node, "/diffSide")),
+        resolved: node["isResolved"].as_bool().unwrap_or(false),
+        outdated: node["isOutdated"].as_bool().unwrap_or(false),
+        comments: array_at(node, "/comments/nodes")
+            .iter()
+            .map(parse_comment)
+            .collect::<Result<_>>()?,
+    })
+}
+
+fn parse_force_push(node: &Value) -> Result<ForcePush> {
+    Ok(ForcePush {
+        actor: str_at(node, "/actor/login").to_string(),
+        at: timestamp_at(node, "/createdAt")?,
+        before: str_at(node, "/beforeCommit/oid").to_string(),
+        after: str_at(node, "/afterCommit/oid").to_string(),
+    })
+}
+
+fn parse_review_decision(decision: &str) -> ReviewDecision {
+    match decision {
+        "APPROVED" => ReviewDecision::Approved,
+        "CHANGES_REQUESTED" => ReviewDecision::ChangesRequested,
+        "REVIEW_REQUIRED" => ReviewDecision::ReviewRequired,
+        _ => ReviewDecision::None,
+    }
+}
+
+/// Splits pending comments into the payload for new review threads and the
+/// drafts that reply to existing ones, which are sent separately.
+fn review_comments(drafts: &[DraftComment]) -> (Vec<Value>, Vec<&DraftComment>) {
+    let mut comments = Vec::new();
+    let mut replies = Vec::new();
+    for draft in drafts {
+        if draft.reply_to.is_some() {
+            replies.push(draft);
+            continue;
+        }
+        let mut comment = json!({
+            "path": draft.path,
+            "body": draft.body,
+            "line": draft.line,
+            "side": draft.side.api_name(),
+        });
+        if let Some(start) = draft.start_line
+            && start < draft.line
+        {
+            comment["start_line"] = json!(start);
+            comment["start_side"] = json!(draft.side.api_name());
+        }
+        comments.push(comment);
+    }
+    (comments, replies)
+}
+
 fn parse_changed_file(file: &Value) -> ChangedFile {
     ChangedFile {
         path: str_at(file, "/filename").to_string(),
@@ -531,6 +538,13 @@ fn avatar_at(value: &Value, pointer: &str) -> Option<String> {
 
 fn str_at<'a>(value: &'a Value, pointer: &str) -> &'a str {
     value.pointer(pointer).and_then(Value::as_str).unwrap_or("")
+}
+
+fn optional_str_at(value: &Value, pointer: &str) -> Option<String> {
+    value
+        .pointer(pointer)
+        .and_then(Value::as_str)
+        .map(str::to_string)
 }
 
 fn array_at<'a>(value: &'a Value, pointer: &str) -> &'a [Value] {
@@ -675,3 +689,421 @@ query($owner: String!, $name: String!, $number: Int!, $cursor: String!) {
     }
   }
 }"#;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn path_segments_are_percent_encoded() {
+        assert_eq!(percent_encode("plain-file_1.rs~"), "plain-file_1.rs~");
+        assert_eq!(percent_encode("a b#c?d"), "a%20b%23c%3Fd");
+        assert_eq!(percent_encode("naïve"), "na%C3%AFve");
+    }
+
+    #[test]
+    fn queries_expand_their_field_placeholders() {
+        let query = expand(PULL_QUERY);
+        assert!(!query.contains("COMMENT_FIELDS"));
+        assert!(query.contains("diffHunk"));
+        assert_eq!(query.matches("databaseId body createdAt url").count(), 2);
+        assert_eq!(query.matches("diffHunk").count(), 1);
+        for page in [COMMITS_PAGE, THREADS_PAGE] {
+            assert!(!expand(page).contains("COMMENT_FIELDS"));
+        }
+    }
+
+    #[test]
+    fn avatars_are_requested_small() {
+        let value = json!({ "plain": "https://a/u/1", "sized": "https://a/u/1?v=4", "none": null });
+        assert_eq!(
+            avatar_at(&value, "/plain").as_deref(),
+            Some("https://a/u/1?s=64")
+        );
+        assert_eq!(
+            avatar_at(&value, "/sized").as_deref(),
+            Some("https://a/u/1?v=4&s=64")
+        );
+        assert_eq!(avatar_at(&value, "/none"), None);
+        assert_eq!(avatar_at(&value, "/missing"), None);
+    }
+
+    #[test]
+    fn missing_json_reads_as_empty() {
+        let value = json!({ "a": { "b": "text", "list": [1, 2] }, "n": null });
+        assert_eq!(str_at(&value, "/a/b"), "text");
+        assert_eq!(str_at(&value, "/a/missing"), "");
+        assert_eq!(str_at(&value, "/n"), "");
+        assert_eq!(array_at(&value, "/a/list").len(), 2);
+        assert!(array_at(&value, "/a/b").is_empty());
+        assert!(array_at(&value, "/nope").is_empty());
+    }
+
+    #[test]
+    fn timestamps_are_required_or_optional() -> Result<()> {
+        let value = json!({ "at": "2024-05-01T10:00:00Z", "bad": "yesterday", "none": null });
+        assert_eq!(timestamp_at(&value, "/at")?.as_second(), 1_714_557_600);
+        assert!(timestamp_at(&value, "/missing").is_err());
+        assert!(timestamp_at(&value, "/bad").is_err());
+        assert!(optional_timestamp_at(&value, "/at")?.is_some());
+        assert!(optional_timestamp_at(&value, "/none")?.is_none());
+        assert!(optional_timestamp_at(&value, "/missing")?.is_none());
+        assert!(optional_timestamp_at(&value, "/bad").is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn enums_fall_back_to_a_default() {
+        assert_eq!(parse_state("MERGED"), PullState::Merged);
+        assert_eq!(parse_state("CLOSED"), PullState::Closed);
+        assert_eq!(parse_state("OPEN"), PullState::Open);
+        assert_eq!(parse_state(""), PullState::Open);
+        assert_eq!(parse_review_state("APPROVED"), ReviewState::Approved);
+        assert_eq!(
+            parse_review_state("CHANGES_REQUESTED"),
+            ReviewState::ChangesRequested
+        );
+        assert_eq!(parse_review_state("DISMISSED"), ReviewState::Dismissed);
+        assert_eq!(parse_review_state("PENDING"), ReviewState::Pending);
+        assert_eq!(parse_review_state("COMMENTED"), ReviewState::Commented);
+        assert_eq!(parse_side("LEFT"), Side::Left);
+        assert_eq!(parse_side("RIGHT"), Side::Right);
+        assert_eq!(parse_side(""), Side::Right);
+    }
+
+    #[test]
+    fn changed_files_are_read_from_the_rest_api() {
+        let renamed = parse_changed_file(&json!({
+            "filename": "src/new.rs",
+            "previous_filename": "src/old.rs",
+            "status": "renamed",
+            "additions": 3,
+            "deletions": 1,
+            "sha": "abc",
+            "patch": "@@ -1 +1 @@\n-a\n+b",
+        }));
+        assert_eq!(renamed.path, "src/new.rs");
+        assert_eq!(renamed.previous_path.as_deref(), Some("src/old.rs"));
+        assert_eq!(renamed.status, FileStatus::Renamed);
+        assert_eq!((renamed.additions, renamed.deletions), (3, 1));
+        assert_eq!(renamed.blob_sha, "abc");
+        assert!(!renamed.is_binary());
+
+        let binary =
+            parse_changed_file(&json!({ "filename": "a.png", "status": "modified", "sha": "def" }));
+        assert_eq!(binary.status, FileStatus::Modified);
+        assert_eq!(binary.previous_path, None);
+        assert!(binary.is_binary());
+
+        for (name, status) in [
+            ("added", FileStatus::Added),
+            ("removed", FileStatus::Removed),
+            ("copied", FileStatus::Copied),
+            ("changed", FileStatus::Changed),
+            ("unchanged", FileStatus::Unchanged),
+            ("something new", FileStatus::Modified),
+        ] {
+            assert_eq!(
+                parse_changed_file(&json!({ "status": name })).status,
+                status
+            );
+        }
+    }
+
+    #[test]
+    fn comments_are_parsed() -> Result<()> {
+        let comment = parse_comment(&json!({
+            "id": "C_1",
+            "databaseId": 42,
+            "body": "looks good",
+            "createdAt": "2024-05-01T10:00:00Z",
+            "url": "https://github.com/o/r/pull/1#discussion_r42",
+            "author": { "login": "alice", "avatarUrl": "https://a/u/1" },
+            "diffHunk": "@@ -1 +1 @@",
+        }))?;
+        assert_eq!(comment.id, 42);
+        assert_eq!(comment.node_id, "C_1");
+        assert_eq!(comment.author, "alice");
+        assert_eq!(comment.diff_hunk.as_deref(), Some("@@ -1 +1 @@"));
+
+        let deleted_author = parse_comment(&json!({
+            "createdAt": "2024-05-01T10:00:00Z",
+            "author": null,
+        }))?;
+        assert_eq!(deleted_author.author, "");
+        assert_eq!(deleted_author.author_avatar, None);
+        assert_eq!(deleted_author.diff_hunk, None);
+        assert!(parse_comment(&json!({ "body": "no date" })).is_err());
+        Ok(())
+    }
+
+    fn fixture() -> Value {
+        json!({
+            "viewer": { "login": "me", "avatarUrl": "https://a/u/me" },
+            "repository": { "pullRequest": {
+                "id": "PR_node",
+                "number": 12,
+                "title": "Add a thing",
+                "body": "Description.",
+                "url": "https://github.com/o/r/pull/12",
+                "state": "OPEN",
+                "isDraft": true,
+                "createdAt": "2024-05-01T10:00:00Z",
+                "updatedAt": "2024-05-02T10:00:00Z",
+                "author": { "login": "alice", "avatarUrl": "https://a/u/alice?v=4" },
+                "baseRefName": "main",
+                "baseRefOid": "base-sha",
+                "headRefName": "feature",
+                "headRefOid": "head-sha",
+                "headRepository": { "nameWithOwner": "alice/r" },
+                "additions": 10,
+                "deletions": 2,
+                "reviewDecision": "CHANGES_REQUESTED",
+                "labels": { "nodes": [{ "name": "bug", "color": "d73a4a" }] },
+                "reviews": { "nodes": [
+                    {
+                        "databaseId": 900,
+                        "state": "CHANGES_REQUESTED",
+                        "body": "Please fix.",
+                        "submittedAt": "2024-05-01T12:00:00Z",
+                        "author": { "login": "bob", "avatarUrl": null },
+                        "commit": { "oid": "head-sha" },
+                    },
+                    { "databaseId": 901, "state": "PENDING", "body": "", "submittedAt": null, "author": { "login": "me" }, "commit": null },
+                ] },
+                "comments": { "nodes": [{
+                    "id": "IC_1", "databaseId": 1, "body": "Thanks!", "createdAt": "2024-05-01T11:00:00Z",
+                    "url": "https://github.com/o/r/pull/12#issuecomment-1",
+                    "author": { "login": "bob", "avatarUrl": "https://a/u/bob" },
+                }] },
+                "timelineItems": { "nodes": [
+                    {
+                        "__typename": "HeadRefForcePushedEvent",
+                        "createdAt": "2024-05-01T13:00:00Z",
+                        "actor": { "login": "alice" },
+                        "beforeCommit": { "oid": "old-head" },
+                        "afterCommit": { "oid": "head-sha" },
+                    },
+                    { "__typename": "SomethingElse" },
+                ] },
+            } },
+        })
+    }
+
+    fn commit_nodes() -> Vec<Value> {
+        vec![
+            json!({ "commit": {
+                "oid": "c1", "messageHeadline": "First", "message": "First\n\nBody.",
+                "committedDate": "2024-05-01T09:00:00Z",
+                "author": { "name": "Alice A", "user": { "login": "alice", "avatarUrl": "https://a/u/alice" } },
+                "parents": { "nodes": [{ "oid": "base-sha" }] },
+            } }),
+            json!({ "commit": {
+                "oid": "c2", "messageHeadline": "Second", "message": "Second",
+                "committedDate": "2024-05-01T09:30:00Z",
+                "author": { "name": "No Account", "user": null },
+                "parents": { "nodes": [] },
+            } }),
+            json!({ "commit": {
+                "oid": "c3", "messageHeadline": "Third", "message": "Third",
+                "committedDate": "2024-05-01T09:40:00Z",
+                "author": null,
+            } }),
+        ]
+    }
+
+    fn thread_nodes() -> Vec<Value> {
+        vec![
+            json!({
+                "id": "T_1", "path": "src/lib.rs", "line": 14, "originalLine": 12, "startLine": 10,
+                "diffSide": "LEFT", "isResolved": true, "isOutdated": false,
+                "comments": { "nodes": [
+                    { "id": "RC_1", "databaseId": 5, "body": "Why?", "createdAt": "2024-05-01T12:00:00Z", "url": "u", "author": { "login": "bob" }, "diffHunk": "@@ -1 +1 @@\n-a\n+b" },
+                    { "id": "RC_2", "databaseId": 6, "body": "Because.", "createdAt": "2024-05-01T12:30:00Z", "url": "u", "author": { "login": "alice" }, "diffHunk": "@@ -1 +1 @@\n-a\n+b" },
+                ] },
+            }),
+            json!({
+                "id": "T_2", "path": "src/old.rs", "line": null, "originalLine": 3, "startLine": null,
+                "diffSide": "RIGHT", "isResolved": false, "isOutdated": true,
+                "comments": { "nodes": [] },
+            }),
+        ]
+    }
+
+    fn parsed() -> PullRequest {
+        let data = fixture();
+        let reference: PullRef = "o/r#12".parse().unwrap();
+        parse_pull_request(
+            &reference,
+            &data,
+            &data["repository"]["pullRequest"],
+            &commit_nodes(),
+            &thread_nodes(),
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn a_pull_request_is_read_from_graphql() {
+        let pull = parsed();
+        assert_eq!(pull.reference.to_string(), "o/r#12");
+        assert_eq!(pull.node_id, "PR_node");
+        assert_eq!(
+            (pull.title.as_str(), pull.body.as_str()),
+            ("Add a thing", "Description.")
+        );
+        assert_eq!(pull.author, "alice");
+        assert_eq!(
+            pull.author_avatar.as_deref(),
+            Some("https://a/u/alice?v=4&s=64")
+        );
+        assert_eq!(pull.state, PullState::Open);
+        assert!(pull.draft);
+        assert!(pull.updated_at > pull.created_at);
+        assert_eq!(
+            (pull.base_ref.as_str(), pull.base_sha.as_str()),
+            ("main", "base-sha")
+        );
+        assert_eq!(
+            (pull.head_ref.as_str(), pull.head_sha.as_str()),
+            ("feature", "head-sha")
+        );
+        assert_eq!(pull.head_repo.as_deref(), Some("alice/r"));
+        assert_eq!((pull.additions, pull.deletions), (10, 2));
+        assert_eq!(pull.review_decision, ReviewDecision::ChangesRequested);
+        assert_eq!(pull.labels.len(), 1);
+        assert_eq!(
+            (pull.labels[0].name.as_str(), pull.labels[0].color.as_str()),
+            ("bug", "d73a4a")
+        );
+        assert_eq!(pull.viewer, "me");
+        assert_eq!(pull.viewer_avatar.as_deref(), Some("https://a/u/me?s=64"));
+        assert_eq!(pull.comments.len(), 1);
+        assert_eq!(pull.comments[0].body, "Thanks!");
+    }
+
+    #[test]
+    fn commit_authors_fall_back_from_login_to_name() {
+        let pull = parsed();
+        let commits: Vec<(&str, Option<&str>, &str)> = pull
+            .commits
+            .iter()
+            .map(|c| (c.sha.as_str(), c.parent.as_deref(), c.author.as_str()))
+            .collect();
+        assert_eq!(
+            commits,
+            [
+                ("c1", Some("base-sha"), "alice"),
+                ("c2", None, "No Account"),
+                ("c3", None, "unknown"),
+            ]
+        );
+        assert_eq!(pull.commits[0].headline, "First");
+        assert_eq!(pull.commits[0].message, "First\n\nBody.");
+        assert!(pull.commits[0].author_avatar.is_some());
+        assert!(pull.commits[1].author_avatar.is_none());
+    }
+
+    #[test]
+    fn reviews_threads_and_force_pushes_are_read() {
+        let pull = parsed();
+        assert_eq!(pull.reviews.len(), 2);
+        assert_eq!(pull.reviews[0].id, 900);
+        assert_eq!(pull.reviews[0].state, ReviewState::ChangesRequested);
+        assert_eq!(pull.reviews[0].commit_sha.as_deref(), Some("head-sha"));
+        assert!(pull.reviews[0].submitted_at.is_some());
+        assert_eq!(pull.reviews[1].state, ReviewState::Pending);
+        assert_eq!(pull.reviews[1].submitted_at, None);
+        assert_eq!(pull.reviews[1].commit_sha, None);
+
+        assert_eq!(pull.threads.len(), 2);
+        let thread = &pull.threads[0];
+        assert_eq!(
+            (thread.node_id.as_str(), thread.path.as_str()),
+            ("T_1", "src/lib.rs")
+        );
+        assert_eq!(
+            (thread.line, thread.original_line, thread.start_line),
+            (Some(14), Some(12), Some(10))
+        );
+        assert_eq!(thread.side, Side::Left);
+        assert!(thread.resolved && !thread.outdated);
+        assert_eq!(thread.comments.len(), 2);
+        assert!(thread.comments[0].diff_hunk.is_some());
+        let outdated = &pull.threads[1];
+        assert_eq!((outdated.line, outdated.start_line), (None, None));
+        assert!(outdated.outdated && !outdated.resolved);
+        assert_eq!(outdated.side, Side::Right);
+
+        assert_eq!(pull.force_pushes.len(), 1);
+        let push = &pull.force_pushes[0];
+        assert_eq!(
+            (
+                push.actor.as_str(),
+                push.before.as_str(),
+                push.after.as_str()
+            ),
+            ("alice", "old-head", "head-sha")
+        );
+    }
+
+    #[test]
+    fn a_pull_request_without_dates_is_an_error() {
+        let mut data = fixture();
+        data["repository"]["pullRequest"]["createdAt"] = Value::Null;
+        let reference: PullRef = "o/r#12".parse().unwrap();
+        let result = parse_pull_request(
+            &reference,
+            &data,
+            &data["repository"]["pullRequest"],
+            &[],
+            &[],
+        );
+        assert!(result.unwrap_err().to_string().contains("/createdAt"));
+    }
+
+    #[test]
+    fn review_decisions_are_parsed() {
+        assert_eq!(parse_review_decision("APPROVED"), ReviewDecision::Approved);
+        assert_eq!(
+            parse_review_decision("CHANGES_REQUESTED"),
+            ReviewDecision::ChangesRequested
+        );
+        assert_eq!(
+            parse_review_decision("REVIEW_REQUIRED"),
+            ReviewDecision::ReviewRequired
+        );
+        assert_eq!(parse_review_decision(""), ReviewDecision::None);
+    }
+
+    #[test]
+    fn drafts_split_into_new_comments_and_replies() {
+        let draft = |line, start_line, reply_to: Option<&str>| DraftComment {
+            id: 0,
+            path: "src/lib.rs".into(),
+            side: Side::Left,
+            start_line,
+            line,
+            body: format!("on {line}"),
+            reply_to: reply_to.map(str::to_string),
+            created_at: Timestamp::UNIX_EPOCH,
+        };
+        let drafts = [
+            draft(5, None, None),
+            draft(9, Some(7), None),
+            draft(4, Some(4), None),
+            draft(1, None, Some("T_1")),
+        ];
+        let (comments, replies) = review_comments(&drafts);
+        assert_eq!(
+            comments,
+            [
+                json!({ "path": "src/lib.rs", "body": "on 5", "line": 5, "side": "LEFT" }),
+                json!({ "path": "src/lib.rs", "body": "on 9", "line": 9, "side": "LEFT", "start_line": 7, "start_side": "LEFT" }),
+                json!({ "path": "src/lib.rs", "body": "on 4", "line": 4, "side": "LEFT" }),
+            ]
+        );
+        assert_eq!(replies.len(), 1);
+        assert_eq!(replies[0].reply_to.as_deref(), Some("T_1"));
+    }
+}

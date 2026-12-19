@@ -147,3 +147,69 @@ pub fn user_theme_files() -> Vec<PathBuf> {
     files.sort();
     files
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_default_config_file_matches_the_defaults() -> Result<()> {
+        let parsed: Config = toml::from_str(DEFAULT_CONFIG)?;
+        let default = Config::default();
+        assert_eq!(parsed.diff, default.diff);
+        assert_eq!(parsed.wrap, default.wrap);
+        assert_eq!(parsed.theme.zed, default.theme.zed);
+        assert_eq!(parsed.theme.appearance, default.theme.appearance);
+        assert_eq!(parsed.theme.light, None);
+        assert_eq!(parsed.lsp.auto_start, default.lsp.auto_start);
+        assert!(parsed.keys.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn an_empty_config_is_the_default() -> Result<()> {
+        let parsed: Config = toml::from_str("")?;
+        assert_eq!(parsed.diff, DiffLayout::Split);
+        assert!(!parsed.wrap);
+        assert!(parsed.theme.zed);
+        assert!(parsed.lsp.auto_start);
+        Ok(())
+    }
+
+    #[test]
+    fn settings_and_keys_are_read() -> Result<()> {
+        let parsed: Config = toml::from_str(
+            r#"
+            diff = "unified"
+            wrap = true
+            [theme]
+            dark = "Gruvbox"
+            appearance = "dark"
+            font_size = 15
+            [lsp]
+            auto_start = false
+            rust_analyzer = "/opt/ra"
+            [keys]
+            "cmd-k" = "command_palette"
+            "n" = ""
+            "#,
+        )?;
+        assert_eq!(parsed.diff, DiffLayout::Unified);
+        assert!(parsed.wrap);
+        assert_eq!(parsed.theme.dark.as_deref(), Some("Gruvbox"));
+        assert_eq!(parsed.theme.appearance, Appearance::Dark);
+        assert_eq!(parsed.theme.font_size, Some(15.0));
+        assert!(parsed.theme.zed);
+        assert!(!parsed.lsp.auto_start);
+        assert_eq!(parsed.lsp.rust_analyzer, Some(PathBuf::from("/opt/ra")));
+        assert_eq!(parsed.keys["cmd-k"], "command_palette");
+        assert_eq!(parsed.keys["n"], "");
+        Ok(())
+    }
+
+    #[test]
+    fn unknown_values_are_rejected() {
+        assert!(toml::from_str::<Config>(r#"diff = "sideways""#).is_err());
+        assert!(toml::from_str::<Config>("[theme]\nappearance = \"dim\"").is_err());
+    }
+}

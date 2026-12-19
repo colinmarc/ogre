@@ -1,14 +1,17 @@
+use std::collections::HashMap;
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use anyhow::Result;
 use jiff::Timestamp;
 
 use crate::cache;
 use crate::diffgen;
+use crate::format::{plural, split_path};
 use crate::github::Client;
 use crate::model::{
     ChangedFile, Comment, Commit, DraftComment, FileStatus, ForcePush, PullRef, PullRequest,
-    Review, Thread,
+    Review, Side, Thread,
 };
 use crate::store::{Store, ViewedFile, Visit};
 
@@ -67,11 +70,47 @@ impl Loaded {
     }
 
     pub fn file_viewed(&self, file: &ChangedFile) -> FileViewState {
-        match self.viewed.iter().find(|v| v.path == file.path) {
+        ViewedFiles::new(&self.viewed).state(file)
+    }
+}
+
+/// The files marked as viewed, each with the blob it had at the time.
+#[derive(Clone, Debug, Default)]
+pub struct ViewedFiles(HashMap<String, String>);
+
+impl ViewedFiles {
+    pub fn new(viewed: &[ViewedFile]) -> Self {
+        Self(
+            viewed
+                .iter()
+                .map(|v| (v.path.clone(), v.blob_sha.clone()))
+                .collect(),
+        )
+    }
+
+    pub fn state(&self, file: &ChangedFile) -> FileViewState {
+        match self.0.get(&file.path) {
             None => FileViewState::Unviewed,
-            Some(v) if v.blob_sha == file.blob_sha => FileViewState::Viewed,
+            Some(blob) if *blob == file.blob_sha => FileViewState::Viewed,
             Some(_) => FileViewState::ChangedSinceViewed,
         }
+    }
+
+    /// Whether `file` was marked viewed and has not changed since.
+    pub fn contains(&self, file: &ChangedFile) -> bool {
+        self.state(file) == FileViewState::Viewed
+    }
+
+    pub fn set(&mut self, file: &ChangedFile, viewed: bool) {
+        if viewed {
+            self.0.insert(file.path.clone(), file.blob_sha.clone());
+        } else {
+            self.0.remove(&file.path);
+        }
+    }
+
+    pub fn count(&self, files: &[ChangedFile]) -> usize {
+        files.iter().filter(|file| self.contains(file)).count()
     }
 }
 
@@ -97,11 +136,21 @@ impl WhatsNew {
         self.commits == 0 && self.comments == 0 && self.reviews == 0 && self.force_pushes == 0
     }
 
+    /// "1 new commit, 2 new comments"
     pub fn summary(&self) -> String {
+        self.describe("new ")
+    }
+
+    /// "new: 1 commit, 2 comments"
+    pub fn compact(&self) -> String {
+        format!("new: {}", self.describe(""))
+    }
+
+    fn describe(&self, new: &str) -> String {
         let mut parts = Vec::new();
         if self.commits > 0 {
             parts.push(format!(
-                "{} new commit{}",
+                "{} {new}commit{}",
                 self.commits,
                 plural(self.commits)
             ));
@@ -115,14 +164,14 @@ impl WhatsNew {
         }
         if self.reviews > 0 {
             parts.push(format!(
-                "{} new review{}",
+                "{} {new}review{}",
                 self.reviews,
                 plural(self.reviews)
             ));
         }
         if self.comments > 0 {
             parts.push(format!(
-                "{} new comment{}",
+                "{} {new}comment{}",
                 self.comments,
                 plural(self.comments)
             ));
@@ -131,58 +180,35 @@ impl WhatsNew {
     }
 }
 
-impl WhatsNew {
-    pub fn compact(&self) -> String {
-        let mut parts = Vec::new();
-        if self.commits > 0 {
-            parts.push(format!("{} commit{}", self.commits, plural(self.commits)));
-        }
-        if self.force_pushes > 0 {
-            parts.push(format!(
-                "{} force-push{}",
-                self.force_pushes,
-                if self.force_pushes == 1 { "" } else { "es" }
-            ));
-        }
-        if self.reviews > 0 {
-            parts.push(format!("{} review{}", self.reviews, plural(self.reviews)));
-        }
-        if self.comments > 0 {
-            parts.push(format!(
-                "{} comment{}",
-                self.comments,
-                plural(self.comments)
-            ));
-        }
-        format!("new: {}", parts.join(", "))
-    }
+/// Orders files so that each directory's files are together, as the file
+/// list shows them.
+fn sort_by_directory(files: &mut [ChangedFile]) {
+    files.sort_by(|a, b| split_path(&a.path).cmp(&split_path(&b.path)));
 }
 
-fn plural(n: usize) -> &'static str {
-    if n == 1 { "" } else { "s" }
+/// How loading a pull request relates to the user's visits to it.
+#[derive(Clone, Debug)]
+pub enum Visiting {
+    /// The pull request is being opened: a visit is recorded.
+    Start,
+    /// It is being refreshed during the visit that began with this state.
+    Continue(Visit),
+    /// It is only being read, as by the command line: nothing is recorded,
+    /// and what is new is measured from the last time it was opened.
+    Peek,
 }
 
 pub fn load(
     client: &Client,
     store: &Store,
     reference: &PullRef,
-    current_visit: Option<Visit>,
+    visiting: Visiting,
 ) -> Result<Loaded> {
     let pull = client.pull_request(reference)?;
     let mut files = client.changed_files(reference)?;
-    files.sort_by(|a, b| {
-        let (da, na) = a.path.rsplit_once('/').unwrap_or(("", &a.path));
-        let (db, nb) = b.path.rsplit_once('/').unwrap_or(("", &b.path));
-        da.cmp(db).then(na.cmp(nb))
-    });
+    sort_by_directory(&mut files);
     let merge_base = client.merge_base(reference, &pull.base_sha, &pull.head_sha)?;
-    let visit = match current_visit {
-        Some(visit) => {
-            store.touch_visit(reference, &pull.head_sha)?;
-            visit
-        }
-        None => store.record_visit(reference, &pull.head_sha)?,
-    };
+    let visit = resolve_visit(store, reference, &pull.head_sha, visiting)?;
     let drafts = store.drafts(reference)?;
     let viewed = store.viewed_files(reference)?;
     Ok(Loaded {
@@ -195,6 +221,28 @@ pub fn load(
     })
 }
 
+fn resolve_visit(
+    store: &Store,
+    reference: &PullRef,
+    head_sha: &str,
+    visiting: Visiting,
+) -> Result<Visit> {
+    match visiting {
+        Visiting::Start => store.record_visit(reference, head_sha),
+        Visiting::Continue(visit) => {
+            store.touch_visit(reference, head_sha)?;
+            Ok(visit)
+        }
+        Visiting::Peek => Ok(match store.last_visit(reference)? {
+            Some((opened_at, head_sha)) => Visit {
+                previous_opened_at: Some(opened_at),
+                previous_head_sha: head_sha,
+            },
+            None => Visit::default(),
+        }),
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct FileSources {
     pub path: String,
@@ -202,40 +250,47 @@ pub struct FileSources {
     pub new: Option<String>,
 }
 
+/// Runs `work` over every job on up to `workers` threads and returns the
+/// results in job order. Every job runs even if an earlier one fails; the
+/// first failure, in job order, is returned.
+fn in_parallel<J: Sync, T: Send>(
+    jobs: &[J],
+    workers: usize,
+    work: impl Fn(&J) -> Result<T> + Sync,
+) -> Result<Vec<T>> {
+    let next = AtomicUsize::new(0);
+    let results: Mutex<Vec<Option<Result<T>>>> = Mutex::new(jobs.iter().map(|_| None).collect());
+    std::thread::scope(|scope| {
+        for _ in 0..workers.max(1).min(jobs.len()) {
+            scope.spawn(|| {
+                loop {
+                    let ix = next.fetch_add(1, Ordering::Relaxed);
+                    let Some(job) = jobs.get(ix) else { break };
+                    let result = work(job);
+                    results.lock().unwrap()[ix] = Some(result);
+                }
+            });
+        }
+    });
+    results
+        .into_inner()
+        .unwrap()
+        .into_iter()
+        .map(|result| result.expect("every job ran"))
+        .collect()
+}
+
+/// Fetches both sides of every changed file, in the order of `files`.
 pub fn fetch_sources(
     client: &Client,
     slug: &str,
     merge_base: &str,
     head_sha: &str,
     files: &[ChangedFile],
-    mut on_file: impl FnMut(FileSources) + Send,
-) -> Result<()> {
-    let queue = Mutex::new(files.iter().collect::<Vec<_>>());
-    let errors = Mutex::new(Vec::new());
-    let on_file = Mutex::new(&mut on_file);
-    let workers = 8.min(files.len().max(1));
-    std::thread::scope(|scope| {
-        for _ in 0..workers {
-            scope.spawn(|| {
-                loop {
-                    let file = {
-                        let mut queue = queue.lock().unwrap();
-                        queue.pop()
-                    };
-                    let Some(file) = file else { break };
-                    match fetch_file_sources(client, slug, merge_base, head_sha, file) {
-                        Ok(sources) => (on_file.lock().unwrap())(sources),
-                        Err(error) => errors.lock().unwrap().push(error),
-                    }
-                }
-            });
-        }
-    });
-    let errors = errors.into_inner().unwrap();
-    if let Some(error) = errors.into_iter().next() {
-        return Err(error);
-    }
-    Ok(())
+) -> Result<Vec<FileSources>> {
+    in_parallel(files, 8, |file| {
+        fetch_file_sources(client, slug, merge_base, head_sha, file)
+    })
 }
 
 fn fetch_file_sources(
@@ -271,10 +326,11 @@ fn fetch_file_sources(
 }
 
 pub fn full_patch(files: &[ChangedFile], sources: &[FileSources]) -> String {
+    let sources: HashMap<&str, &FileSources> =
+        sources.iter().map(|s| (s.path.as_str(), s)).collect();
     let mut patch = String::new();
     for file in files {
-        let sources = sources.iter().find(|s| s.path == file.path);
-        match sources {
+        match sources.get(file.path.as_str()) {
             Some(s) if !file.is_binary() => {
                 patch.push_str(&diffgen::patch_from_contents(
                     file,
@@ -351,7 +407,7 @@ pub struct RevisionDiff {
 #[derive(Clone, Debug)]
 pub struct RebasedRange {
     pub path: String,
-    pub side: crate::model::Side,
+    pub side: Side,
     pub start: usize,
     pub end: usize,
 }
@@ -371,8 +427,10 @@ pub fn revision_files(
 ) -> Result<RevisionListing> {
     let base_sha = &loaded.pull.base_sha;
     if revision.is_linear() {
+        let mut files = client.compare(slug, from, to)?.files;
+        sort_by_directory(&mut files);
         return Ok(RevisionListing {
-            files: client.compare(slug, from, to)?.files,
+            files,
             upstream: None,
         });
     }
@@ -398,9 +456,19 @@ pub fn revision_files(
         }
         Err(error) => log::warn!("listing files at {from}: {error:#}"),
     }
+    Ok(RevisionListing {
+        files: unlisted_files(paths),
+        upstream,
+    })
+}
+
+/// Stand-ins for files GitHub has not listed for a comparison: every path
+/// that might differ, to be narrowed down by comparing contents. The empty
+/// patch marks them as text, so that both sides get fetched.
+fn unlisted_files(mut paths: Vec<String>) -> Vec<ChangedFile> {
     paths.sort();
     paths.dedup();
-    let files = paths
+    let mut files: Vec<ChangedFile> = paths
         .into_iter()
         .map(|path| ChangedFile {
             path,
@@ -412,16 +480,69 @@ pub fn revision_files(
             patch: Some(String::new()),
         })
         .collect();
-    Ok(RevisionListing { files, upstream })
+    sort_by_directory(&mut files);
+    files
 }
 
+/// The contents of one file at each end of a revision, and at each end of
+/// what happened upstream in the meantime, where that is known.
 #[derive(Default)]
 struct Versions {
-    path: String,
     old: Option<String>,
     new: Option<String>,
     upstream_old: Option<String>,
     upstream_new: Option<String>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Slot {
+    Old,
+    New,
+    UpstreamOld,
+    UpstreamNew,
+}
+
+/// One file to fetch: `path` at `sha`, for the `slot` of `files[file]`.
+#[derive(Debug, PartialEq, Eq)]
+struct Fetch<'a> {
+    sha: &'a str,
+    path: &'a str,
+    file: usize,
+    slot: Slot,
+}
+
+fn plan_fetches<'a>(
+    files: &'a [ChangedFile],
+    from: &'a str,
+    to: &'a str,
+    upstream: Option<&'a (String, String)>,
+) -> Vec<Fetch<'a>> {
+    let mut fetches = Vec::new();
+    for (ix, file) in files.iter().enumerate() {
+        if file.is_binary() {
+            continue;
+        }
+        let mut fetch = |sha: &'a str, path: &'a str, slot| {
+            fetches.push(Fetch {
+                sha,
+                path,
+                file: ix,
+                slot,
+            })
+        };
+        if file.status != FileStatus::Added {
+            let old_path = file.previous_path.as_deref().unwrap_or(&file.path);
+            fetch(from, old_path, Slot::Old);
+        }
+        if file.status != FileStatus::Removed {
+            fetch(to, &file.path, Slot::New);
+        }
+        if let Some((upstream_from, upstream_to)) = upstream {
+            fetch(upstream_from, &file.path, Slot::UpstreamOld);
+            fetch(upstream_to, &file.path, Slot::UpstreamNew);
+        }
+    }
+    fetches
 }
 
 pub fn revision_diff(
@@ -432,63 +553,37 @@ pub fn revision_diff(
     files: &[ChangedFile],
     upstream: Option<(String, String)>,
 ) -> Result<RevisionDiff> {
-    let mut jobs = Vec::new();
-    for file in files {
-        if file.is_binary() {
-            continue;
-        }
-        if file.status != FileStatus::Added {
-            let old_path = file.previous_path.as_deref().unwrap_or(&file.path);
-            jobs.push((from, old_path, &file.path, Slot::Old));
-        }
-        if file.status != FileStatus::Removed {
-            jobs.push((to, file.path.as_str(), &file.path, Slot::New));
-        }
-        if let Some((upstream_from, upstream_to)) = &upstream {
-            jobs.push((
-                upstream_from.as_str(),
-                file.path.as_str(),
-                &file.path,
-                Slot::UpstreamOld,
-            ));
-            jobs.push((
-                upstream_to.as_str(),
-                file.path.as_str(),
-                &file.path,
-                Slot::UpstreamNew,
-            ));
+    let fetches = plan_fetches(files, from, to, upstream.as_ref());
+    let texts = in_parallel(&fetches, 16, |fetch| {
+        cache::fetch_file(client, slug, fetch.sha, fetch.path)
+    })?;
+    let mut versions: Vec<Versions> = files.iter().map(|_| Versions::default()).collect();
+    for (fetch, text) in fetches.iter().zip(texts) {
+        let entry = &mut versions[fetch.file];
+        match fetch.slot {
+            Slot::Old => entry.old = text,
+            Slot::New => entry.new = text,
+            Slot::UpstreamOld => entry.upstream_old = text,
+            Slot::UpstreamNew => entry.upstream_new = text,
         }
     }
-    let mut versions: Vec<Versions> = files
-        .iter()
-        .map(|file| Versions {
-            path: file.path.clone(),
-            ..Versions::default()
-        })
-        .collect();
-    fetch_many(client, slug, &jobs, |path, slot, text| {
-        if let Some(entry) = versions.iter_mut().find(|v| v.path == *path) {
-            match slot {
-                Slot::Old => entry.old = text,
-                Slot::New => entry.new = text,
-                Slot::UpstreamOld => entry.upstream_old = text,
-                Slot::UpstreamNew => entry.upstream_new = text,
-            }
-        }
-    })?;
+    Ok(diff_versions(files, &versions))
+}
+
+/// Diffs each file's two versions. Files whose contents turn out to be
+/// identical are dropped. Lines that changed the same way upstream are
+/// classified as rebased, and a second patch without them is kept alongside.
+fn diff_versions(files: &[ChangedFile], versions: &[Versions]) -> RevisionDiff {
     let mut diff = RevisionDiff::default();
-    let mut filtered_files = Vec::new();
-    let mut filtered_patch = String::new();
-    for file in files {
-        let Some(v) = versions.iter().find(|v| v.path == file.path) else {
-            continue;
-        };
+    let mut kept_files = Vec::new();
+    let mut kept_patch = String::new();
+    for (file, v) in files.iter().zip(versions) {
         if file.is_binary() {
             let header = diffgen::patch_from_github(std::slice::from_ref(file));
             diff.patch.push_str(&header);
-            filtered_patch.push_str(&header);
+            kept_patch.push_str(&header);
             diff.files.push(file.clone());
-            filtered_files.push(file.clone());
+            kept_files.push(file.clone());
             continue;
         }
         let old = v.old.as_deref().unwrap_or("");
@@ -506,35 +601,27 @@ pub fn revision_diff(
             _ => None,
         };
         let mut file = file.clone();
-        file.status = if old.is_empty() {
-            FileStatus::Added
+        if old.is_empty() {
+            file.status = FileStatus::Added;
         } else if new.is_empty() {
-            FileStatus::Removed
-        } else {
-            file.status
+            file.status = FileStatus::Removed;
+        }
+        let with_counts = |rendered: &diffgen::Rendered| ChangedFile {
+            additions: rendered.additions,
+            deletions: rendered.deletions,
+            ..file.clone()
         };
         let all = diffgen::render_patch(&file, old, new, &groups, noise.as_deref(), false);
-        for range in &all.noise_old {
-            diff.rebased.push(RebasedRange {
+        for (side, ranges) in [(Side::Left, &all.noise_old), (Side::Right, &all.noise_new)] {
+            diff.rebased.extend(ranges.iter().map(|range| RebasedRange {
                 path: file.path.clone(),
-                side: crate::model::Side::Left,
+                side,
                 start: range.start,
                 end: range.end - 1,
-            });
+            }));
         }
-        for range in &all.noise_new {
-            diff.rebased.push(RebasedRange {
-                path: file.path.clone(),
-                side: crate::model::Side::Right,
-                start: range.start,
-                end: range.end - 1,
-            });
-        }
-        let mut full_file = file.clone();
-        full_file.additions = all.additions;
-        full_file.deletions = all.deletions;
         diff.patch.push_str(&all.patch);
-        diff.files.push(full_file);
+        diff.files.push(with_counts(&all));
         let kept = match &noise {
             Some(noise) => {
                 diff.rebased_lines += noise.iter().map(diffgen::GroupNoise::count).sum::<usize>();
@@ -543,61 +630,14 @@ pub fn revision_diff(
             None => all,
         };
         if kept.additions > 0 || kept.deletions > 0 {
-            let mut kept_file = file.clone();
-            kept_file.additions = kept.additions;
-            kept_file.deletions = kept.deletions;
-            filtered_patch.push_str(&kept.patch);
-            filtered_files.push(kept_file);
+            kept_patch.push_str(&kept.patch);
+            kept_files.push(with_counts(&kept));
         }
     }
     if diff.rebased_lines > 0 {
-        diff.without_rebased = Some((filtered_files, filtered_patch));
+        diff.without_rebased = Some((kept_files, kept_patch));
     }
-    Ok(diff)
-}
-
-#[derive(Clone, Copy)]
-enum Slot {
-    Old,
-    New,
-    UpstreamOld,
-    UpstreamNew,
-}
-
-fn fetch_many(
-    client: &Client,
-    slug: &str,
-    jobs: &[(&str, &str, &String, Slot)],
-    mut on_file: impl FnMut(&String, Slot, Option<String>) + Send,
-) -> Result<()> {
-    let queue = Mutex::new(jobs.iter().collect::<Vec<_>>());
-    let errors = Mutex::new(Vec::new());
-    let on_file = Mutex::new(&mut on_file);
-    let workers = 16.min(jobs.len().max(1));
-    std::thread::scope(|scope| {
-        for _ in 0..workers {
-            scope.spawn(|| {
-                loop {
-                    let job = {
-                        let mut queue = queue.lock().unwrap();
-                        queue.pop()
-                    };
-                    let Some((sha, fetch_path, path, side)) = job else {
-                        break;
-                    };
-                    match cache::fetch_file(client, slug, sha, fetch_path) {
-                        Ok(text) => (on_file.lock().unwrap())(path, *side, text),
-                        Err(error) => errors.lock().unwrap().push(error),
-                    }
-                }
-            });
-        }
-    });
-    let errors = errors.into_inner().unwrap();
-    if let Some(error) = errors.into_iter().next() {
-        return Err(error);
-    }
-    Ok(())
+    diff
 }
 
 #[derive(Clone, Debug)]
@@ -649,4 +689,554 @@ pub fn timeline(pull: &PullRequest) -> Vec<TimelineItem> {
     }
     items.sort_by_key(TimelineItem::at);
     items
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::model::ReviewState;
+    use crate::store::ViewedFile;
+    use crate::testing::{
+        at, comment, commit, file, force_push, loaded, pull_request, review, thread, visit,
+    };
+
+    #[test]
+    fn first_visit_has_nothing_new() {
+        let mut pull = pull_request();
+        pull.commits.push(commit("a", None, 10));
+        let loaded = loaded(pull, visit(None, None));
+        let new = loaded.whats_new();
+        assert!(new.is_empty());
+        assert_eq!(new.since, None);
+        assert!(!loaded.is_new(at(10)));
+    }
+
+    #[test]
+    fn whats_new_counts_activity_after_the_last_visit() {
+        let mut pull = pull_request();
+        pull.commits = vec![commit("a", None, 50), commit("b", Some("a"), 150)];
+        pull.comments = vec![comment("author", 50), comment("author", 150)];
+        pull.threads = vec![thread(
+            "src/lib.rs",
+            Some(3),
+            vec![comment("author", 160), comment("author", 170)],
+        )];
+        pull.reviews = vec![
+            review("other", ReviewState::Approved, "", Some(50)),
+            review("other", ReviewState::Approved, "", Some(150)),
+            review("other", ReviewState::Pending, "", None),
+        ];
+        pull.force_pushes = vec![force_push("x", "y", 150), force_push("y", "z", 180)];
+        let loaded = loaded(pull, visit(Some(100), Some("old-head")));
+        let new = loaded.whats_new();
+        assert_eq!(new.since, Some(at(100)));
+        assert_eq!(new.commits, 1);
+        assert_eq!(new.comments, 3);
+        assert_eq!(new.reviews, 1);
+        assert_eq!(new.force_pushes, 2);
+        assert!(new.head_changed);
+        assert!(!new.is_empty());
+        assert!(loaded.is_new(at(101)));
+        assert!(!loaded.is_new(at(100)));
+    }
+
+    #[test]
+    fn whats_new_ignores_the_viewers_own_activity() {
+        let mut pull = pull_request();
+        pull.comments = vec![comment("me", 150)];
+        pull.threads = vec![thread("a.rs", Some(1), vec![comment("me", 150)])];
+        pull.reviews = vec![review("me", ReviewState::Commented, "hi", Some(150))];
+        let loaded = loaded(pull, visit(Some(100), Some("head")));
+        let new = loaded.whats_new();
+        assert!(new.is_empty());
+        assert!(!new.head_changed);
+    }
+
+    #[test]
+    fn whats_new_is_summarised_with_plurals() {
+        let new = WhatsNew {
+            since: Some(at(0)),
+            commits: 1,
+            comments: 2,
+            reviews: 1,
+            force_pushes: 2,
+            head_changed: true,
+        };
+        assert_eq!(
+            new.summary(),
+            "1 new commit, 2 force-pushes, 1 new review, 2 new comments"
+        );
+        assert_eq!(
+            new.compact(),
+            "new: 1 commit, 2 force-pushes, 1 review, 2 comments"
+        );
+        let one = WhatsNew {
+            force_pushes: 1,
+            ..WhatsNew::default()
+        };
+        assert_eq!(one.summary(), "1 force-push");
+        assert_eq!(WhatsNew::default().summary(), "");
+    }
+
+    #[test]
+    fn file_view_state_follows_the_blob() {
+        let mut loaded = loaded(pull_request(), visit(None, None));
+        let seen = file("seen.rs", FileStatus::Modified);
+        let stale = file("stale.rs", FileStatus::Modified);
+        let fresh = file("fresh.rs", FileStatus::Modified);
+        loaded.viewed = vec![
+            ViewedFile {
+                path: seen.path.clone(),
+                blob_sha: seen.blob_sha.clone(),
+            },
+            ViewedFile {
+                path: stale.path.clone(),
+                blob_sha: "an older blob".into(),
+            },
+        ];
+        assert_eq!(loaded.file_viewed(&seen), FileViewState::Viewed);
+        assert_eq!(
+            loaded.file_viewed(&stale),
+            FileViewState::ChangedSinceViewed
+        );
+        assert_eq!(loaded.file_viewed(&fresh), FileViewState::Unviewed);
+    }
+
+    #[test]
+    fn viewed_files_can_be_marked_and_counted() {
+        let a = file("a.rs", FileStatus::Modified);
+        let b = file("b.rs", FileStatus::Modified);
+        let mut viewed = ViewedFiles::default();
+        assert!(!viewed.contains(&a));
+        viewed.set(&a, true);
+        viewed.set(&b, true);
+        assert_eq!(viewed.count(&[a.clone(), b.clone()]), 2);
+
+        let mut changed = a.clone();
+        changed.blob_sha = "a newer blob".into();
+        assert!(!viewed.contains(&changed));
+        assert_eq!(viewed.state(&changed), FileViewState::ChangedSinceViewed);
+        assert_eq!(viewed.count(&[changed.clone(), b.clone()]), 1);
+
+        viewed.set(&changed, false);
+        assert_eq!(viewed.state(&changed), FileViewState::Unviewed);
+        viewed.set(&b, false);
+        assert_eq!(viewed.count(&[a, b]), 0);
+    }
+
+    #[test]
+    fn full_patch_prefers_fetched_sources() {
+        let mut with_sources = file("a.txt", FileStatus::Modified);
+        with_sources.patch = Some("@@ -1 +1 @@\n-github\n+patch\n".into());
+        let mut without = file("b.txt", FileStatus::Modified);
+        without.patch = Some("@@ -1 +1 @@\n-only\n+github\n".into());
+        let mut binary = file("c.png", FileStatus::Modified);
+        binary.patch = None;
+        binary.additions = 1;
+        let sources = vec![
+            FileSources {
+                path: "a.txt".into(),
+                old: Some("one\ntwo\n".into()),
+                new: Some("one\nTWO\n".into()),
+            },
+            FileSources {
+                path: "c.png".into(),
+                old: None,
+                new: None,
+            },
+        ];
+        let patch = full_patch(&[with_sources, without, binary], &sources);
+        assert!(patch.contains("@@ -1,2 +1,2 @@\n one\n-two\n+TWO\n"));
+        assert!(!patch.contains("-github"));
+        assert!(patch.contains("-only\n+github\n"));
+        assert!(patch.contains("Binary files a/c.png and b/c.png differ"));
+        let order: Vec<usize> = ["a.txt", "b.txt", "c.png"]
+            .iter()
+            .map(|path| patch.find(&format!("diff --git a/{path}")).unwrap())
+            .collect();
+        assert!(order.is_sorted());
+    }
+
+    #[test]
+    fn revision_ranges() {
+        let root = Revision::Commit {
+            index: 0,
+            commit: commit("a", None, 1),
+        };
+        let child = Revision::Commit {
+            index: 1,
+            commit: commit("b", Some("a"), 2),
+        };
+        let since = Revision::SinceLastVisit { from: "old".into() };
+        let push = Revision::Push {
+            from: "p".into(),
+            to: "q".into(),
+            author: "author".into(),
+            count: 2,
+        };
+        let forced = Revision::ForcePush(force_push("x", "y", 3));
+        assert_eq!(root.range("head"), None);
+        assert_eq!(child.range("head"), Some(("a".into(), "b".into())));
+        assert_eq!(since.range("head"), Some(("old".into(), "head".into())));
+        assert_eq!(push.range("head"), Some(("p".into(), "q".into())));
+        assert_eq!(forced.range("head"), Some(("x".into(), "y".into())));
+        assert!(child.is_linear() && push.is_linear());
+        assert!(!since.is_linear() && !forced.is_linear());
+        assert_eq!(since.title(), "Since your last visit");
+        assert_eq!(child.title(), "commit b");
+        assert_eq!(push.title(), "2 commits pushed by author");
+        assert_eq!(forced.title(), "Force-push by author");
+    }
+
+    #[test]
+    fn revisions_compare_by_kind_and_range() {
+        let a = Revision::Commit {
+            index: 1,
+            commit: commit("b", Some("a"), 2),
+        };
+        let same_range_other_index = Revision::Commit {
+            index: 7,
+            commit: commit("b", Some("a"), 99),
+        };
+        let push_over_same_range = Revision::Push {
+            from: "a".into(),
+            to: "b".into(),
+            author: "author".into(),
+            count: 1,
+        };
+        assert!(a == same_range_other_index);
+        assert!(a != push_over_same_range);
+        assert!(
+            Revision::SinceLastVisit { from: "x".into() }
+                != Revision::SinceLastVisit { from: "y".into() }
+        );
+    }
+
+    #[test]
+    fn timeline_is_chronological_and_skips_empty_reviews() {
+        let mut pull = pull_request();
+        pull.commits = vec![commit("a", None, 30)];
+        pull.force_pushes = vec![force_push("x", "y", 10)];
+        pull.comments = vec![comment("other", 20)];
+        pull.threads = vec![thread(
+            "a.rs",
+            Some(1),
+            vec![comment("other", 50), comment("me", 40)],
+        )];
+        pull.reviews = vec![
+            review("other", ReviewState::Commented, "  ", Some(5)),
+            review("other", ReviewState::Commented, "see below", Some(45)),
+            review("other", ReviewState::Approved, "", Some(60)),
+            review("me", ReviewState::Pending, "draft", None),
+        ];
+        let kinds: Vec<(&str, i64)> = timeline(&pull)
+            .iter()
+            .map(|item| {
+                let kind = match item {
+                    TimelineItem::Commit(_) => "commit",
+                    TimelineItem::ForcePush(_) => "force-push",
+                    TimelineItem::Review(_) => "review",
+                    TimelineItem::Comment(_) => "comment",
+                    TimelineItem::ThreadComment { .. } => "thread",
+                };
+                (kind, item.at().as_second())
+            })
+            .collect();
+        assert_eq!(
+            kinds,
+            vec![
+                ("force-push", 10),
+                ("comment", 20),
+                ("commit", 30),
+                ("thread", 40),
+                ("review", 45),
+                ("thread", 50),
+                ("review", 60),
+            ]
+        );
+    }
+
+    #[test]
+    fn parallel_work_keeps_job_order() -> Result<()> {
+        let jobs: Vec<usize> = (0..100).collect();
+        let doubled = in_parallel(&jobs, 8, |n| Ok(n * 2))?;
+        assert_eq!(doubled, jobs.iter().map(|n| n * 2).collect::<Vec<_>>());
+        assert!(in_parallel(&[] as &[usize], 8, |n| Ok(*n))?.is_empty());
+        assert_eq!(in_parallel(&[7], 1, |n| Ok(*n))?, [7]);
+        Ok(())
+    }
+
+    #[test]
+    fn parallel_work_reports_the_first_failure_after_running_everything() {
+        let ran = AtomicUsize::new(0);
+        let jobs: Vec<usize> = (0..20).collect();
+        let result = in_parallel(&jobs, 4, |n| {
+            ran.fetch_add(1, Ordering::Relaxed);
+            if *n == 5 || *n == 15 {
+                anyhow::bail!("job {n} failed")
+            }
+            Ok(*n)
+        });
+        assert_eq!(result.unwrap_err().to_string(), "job 5 failed");
+        assert_eq!(ran.load(Ordering::Relaxed), 20);
+    }
+
+    #[test]
+    fn files_sort_by_directory_then_name() {
+        let mut files: Vec<ChangedFile> =
+            ["src/b.rs", "z.txt", "src/app/a.rs", "src/a.rs", "a.txt"]
+                .iter()
+                .map(|path| file(path, FileStatus::Modified))
+                .collect();
+        sort_by_directory(&mut files);
+        let paths: Vec<&str> = files.iter().map(|f| f.path.as_str()).collect();
+        assert_eq!(
+            paths,
+            ["a.txt", "z.txt", "src/a.rs", "src/b.rs", "src/app/a.rs"]
+        );
+    }
+
+    #[test]
+    fn unlisted_files_are_unique_text_files() {
+        let files = unlisted_files(vec![
+            "src/b.rs".into(),
+            "src/app/a.rs".into(),
+            "a.rs".into(),
+            "src/b.rs".into(),
+        ]);
+        let paths: Vec<&str> = files.iter().map(|f| f.path.as_str()).collect();
+        assert_eq!(paths, ["a.rs", "src/b.rs", "src/app/a.rs"]);
+        assert!(files.iter().all(|f| !f.is_binary()));
+    }
+
+    fn slots(fetches: &[Fetch<'_>], file: usize) -> Vec<(Slot, String)> {
+        fetches
+            .iter()
+            .filter(|f| f.file == file)
+            .map(|f| (f.slot, format!("{}@{}", f.path, f.sha)))
+            .collect()
+    }
+
+    #[test]
+    fn fetches_cover_the_sides_that_exist() {
+        let mut renamed = file("new.rs", FileStatus::Renamed);
+        renamed.previous_path = Some("old.rs".into());
+        let mut binary = file("logo.png", FileStatus::Modified);
+        binary.patch = None;
+        let files = [
+            file("mod.rs", FileStatus::Modified),
+            file("added.rs", FileStatus::Added),
+            file("removed.rs", FileStatus::Removed),
+            renamed,
+            binary,
+        ];
+        let fetches = plan_fetches(&files, "from", "to", None);
+        assert_eq!(
+            slots(&fetches, 0),
+            [
+                (Slot::Old, "mod.rs@from".into()),
+                (Slot::New, "mod.rs@to".into())
+            ]
+        );
+        assert_eq!(slots(&fetches, 1), [(Slot::New, "added.rs@to".into())]);
+        assert_eq!(slots(&fetches, 2), [(Slot::Old, "removed.rs@from".into())]);
+        assert_eq!(
+            slots(&fetches, 3),
+            [
+                (Slot::Old, "old.rs@from".into()),
+                (Slot::New, "new.rs@to".into())
+            ]
+        );
+        assert!(slots(&fetches, 4).is_empty());
+    }
+
+    #[test]
+    fn fetches_include_upstream_when_the_base_moved() {
+        let files = [file("mod.rs", FileStatus::Modified)];
+        let upstream = ("base1".to_string(), "base2".to_string());
+        let fetches = plan_fetches(&files, "from", "to", Some(&upstream));
+        assert_eq!(
+            slots(&fetches, 0),
+            [
+                (Slot::Old, "mod.rs@from".into()),
+                (Slot::New, "mod.rs@to".into()),
+                (Slot::UpstreamOld, "mod.rs@base1".into()),
+                (Slot::UpstreamNew, "mod.rs@base2".into()),
+            ]
+        );
+    }
+
+    fn versions(old: Option<&str>, new: Option<&str>) -> Versions {
+        Versions {
+            old: old.map(str::to_string),
+            new: new.map(str::to_string),
+            ..Versions::default()
+        }
+    }
+
+    #[test]
+    fn unchanged_files_drop_out_of_a_revision() {
+        let files = [
+            file("same.rs", FileStatus::Modified),
+            file("changed.rs", FileStatus::Modified),
+            file("missing.rs", FileStatus::Modified),
+        ];
+        let diff = diff_versions(
+            &files,
+            &[
+                versions(Some("a\n"), Some("a\n")),
+                versions(Some("a\nb\n"), Some("a\nB\nc\n")),
+                versions(None, None),
+            ],
+        );
+        assert_eq!(diff.files.len(), 1);
+        assert_eq!(diff.files[0].path, "changed.rs");
+        assert_eq!((diff.files[0].additions, diff.files[0].deletions), (2, 1));
+        assert!(
+            diff.patch
+                .starts_with("diff --git a/changed.rs b/changed.rs\n")
+        );
+        assert!(diff.patch.ends_with("@@ -1,2 +1,3 @@\n a\n-b\n+B\n+c\n"));
+        assert!(diff.rebased.is_empty());
+        assert_eq!(diff.rebased_lines, 0);
+        assert!(diff.without_rebased.is_none());
+    }
+
+    #[test]
+    fn files_that_appear_or_vanish_change_status() {
+        let files = [
+            file("appears.rs", FileStatus::Modified),
+            file("vanishes.rs", FileStatus::Modified),
+        ];
+        let diff = diff_versions(
+            &files,
+            &[versions(None, Some("a\n")), versions(Some("a\n"), None)],
+        );
+        assert_eq!(diff.files[0].status, FileStatus::Added);
+        assert_eq!(diff.files[1].status, FileStatus::Removed);
+        assert!(diff.patch.contains(
+            "new file mode 100644\n--- /dev/null\n+++ b/appears.rs\n@@ -0,0 +1,1 @@\n+a\n"
+        ));
+        assert!(diff.patch.contains(
+            "deleted file mode 100644\n--- a/vanishes.rs\n+++ /dev/null\n@@ -1,1 +0,0 @@\n-a\n"
+        ));
+    }
+
+    #[test]
+    fn binary_files_are_listed_without_contents() {
+        let mut binary = file("logo.png", FileStatus::Modified);
+        binary.patch = None;
+        binary.additions = 1;
+        let diff = diff_versions(&[binary], &[Versions::default()]);
+        assert_eq!(diff.files.len(), 1);
+        assert!(
+            diff.patch
+                .contains("Binary files a/logo.png and b/logo.png differ")
+        );
+    }
+
+    #[test]
+    fn rebased_lines_are_marked_and_a_patch_without_them_is_kept() {
+        let files = [
+            file("mixed.rs", FileStatus::Modified),
+            file("only_rebased.rs", FileStatus::Modified),
+            file("own.rs", FileStatus::Modified),
+        ];
+        let mixed = Versions {
+            old: Some("a\nb\nc\nd\n".into()),
+            new: Some("a\nB\nc\nD\n".into()),
+            upstream_old: Some("b\n".into()),
+            upstream_new: Some("B\n".into()),
+        };
+        let only_rebased = Versions {
+            old: Some("x\n".into()),
+            new: Some("y\n".into()),
+            upstream_old: Some("x\n".into()),
+            upstream_new: Some("y\n".into()),
+        };
+        let own = Versions {
+            old: Some("1\n".into()),
+            new: Some("2\n".into()),
+            upstream_old: Some("same\n".into()),
+            upstream_new: Some("same\n".into()),
+        };
+        let diff = diff_versions(&files, &[mixed, only_rebased, own]);
+
+        assert_eq!(diff.files.len(), 3);
+        assert_eq!(diff.rebased_lines, 4);
+        let ranges: Vec<(&str, Side, usize, usize)> = diff
+            .rebased
+            .iter()
+            .map(|r| (r.path.as_str(), r.side, r.start, r.end))
+            .collect();
+        assert_eq!(
+            ranges,
+            [
+                ("mixed.rs", Side::Left, 2, 2),
+                ("mixed.rs", Side::Right, 2, 2),
+                ("only_rebased.rs", Side::Left, 1, 1),
+                ("only_rebased.rs", Side::Right, 1, 1),
+            ]
+        );
+
+        let (kept_files, kept_patch) = diff.without_rebased.as_ref().unwrap();
+        let kept: Vec<(&str, u64, u64)> = kept_files
+            .iter()
+            .map(|f| (f.path.as_str(), f.additions, f.deletions))
+            .collect();
+        assert_eq!(kept, [("mixed.rs", 1, 1), ("own.rs", 1, 1)]);
+        assert!(kept_patch.contains("@@ -1,4 +1,4 @@\n a\n B\n c\n-d\n+D\n"));
+        assert!(!kept_patch.contains("only_rebased.rs"));
+        assert!(diff.patch.contains("only_rebased.rs"));
+        assert_eq!((diff.files[0].additions, diff.files[0].deletions), (2, 2));
+    }
+
+    #[test]
+    fn upstream_changes_elsewhere_are_not_noise() {
+        let files = [file("a.rs", FileStatus::Modified)];
+        let v = Versions {
+            old: Some("a\n".into()),
+            new: Some("b\n".into()),
+            upstream_old: Some("p\n".into()),
+            upstream_new: Some("q\n".into()),
+        };
+        let diff = diff_versions(&files, &[v]);
+        assert_eq!(diff.rebased_lines, 0);
+        assert!(diff.without_rebased.is_none());
+        assert_eq!(diff.files.len(), 1);
+    }
+
+    #[test]
+    fn peeking_leaves_no_trace_of_a_visit() -> Result<()> {
+        let store = Store::open_in_memory()?;
+        let pull = crate::testing::pull_ref();
+        let peeked = resolve_visit(&store, &pull, "head", Visiting::Peek)?;
+        assert!(peeked.previous_opened_at.is_none() && peeked.previous_head_sha.is_none());
+        assert!(store.last_visit(&pull)?.is_none());
+
+        resolve_visit(&store, &pull, "one", Visiting::Start)?;
+        let (opened_at, _) = store.last_visit(&pull)?.unwrap();
+        let peeked = resolve_visit(&store, &pull, "two", Visiting::Peek)?;
+        assert_eq!(peeked.previous_opened_at, Some(opened_at));
+        assert_eq!(peeked.previous_head_sha.as_deref(), Some("one"));
+        let (still_opened_at, head) = store.last_visit(&pull)?.unwrap();
+        assert_eq!(still_opened_at, opened_at);
+        assert_eq!(head.as_deref(), Some("one"));
+        Ok(())
+    }
+
+    #[test]
+    fn continuing_a_visit_keeps_its_baseline_and_notes_the_head() -> Result<()> {
+        let store = Store::open_in_memory()?;
+        let pull = crate::testing::pull_ref();
+        let started = resolve_visit(&store, &pull, "one", Visiting::Start)?;
+        assert!(started.previous_opened_at.is_none());
+        let baseline = crate::testing::visit(Some(100), Some("zero"));
+        let continued = resolve_visit(&store, &pull, "two", Visiting::Continue(baseline))?;
+        assert_eq!(continued.previous_opened_at, Some(at(100)));
+        assert_eq!(continued.previous_head_sha.as_deref(), Some("zero"));
+        let (_, head) = store.last_visit(&pull)?.unwrap();
+        assert_eq!(head.as_deref(), Some("two"));
+        Ok(())
+    }
 }

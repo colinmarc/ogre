@@ -14,9 +14,9 @@ use gpui_kit::{
     prelude::FluentBuilder as _,
 };
 
-use super::format::relative;
 use super::review::Review;
 use super::*;
+use crate::format::{count, plural, relative};
 use crate::model::{PullState, ReviewDecision};
 use crate::session::Revision;
 
@@ -49,7 +49,7 @@ impl Review {
         let body = pull.body.clone();
         let labels: Vec<SharedString> = pull.labels.iter().map(|l| l.name.clone().into()).collect();
         let since_changed = self.since.as_ref().map(|s| s.files.len()).unwrap_or(0);
-        let showing_since = matches!(self.revision, Some(Revision::SinceLastVisit { .. }));
+        let showing_since = matches!(self.revision(), Some(Revision::SinceLastVisit { .. }));
         let _ = window;
         Some(
             v_flex()
@@ -115,11 +115,7 @@ impl Review {
                                 .child(Icon::new(IconName::ArrowRight).xsmall())
                                 .child(pull.base_ref.clone()),
                         )
-                        .child(div().flex_none().child(format!(
-                            "{} commit{}",
-                            pull.commits.len(),
-                            if pull.commits.len() == 1 { "" } else { "s" }
-                        )))
+                        .child(div().flex_none().child(count(pull.commits.len(), "commit")))
                         .child(super::files::counts(pull.additions, pull.deletions, cx))
                         .child(div().flex_none().child(format!("updated {} ago", relative(pull.updated_at))))
                         .children(labels.into_iter().take(4).map(|label| {
@@ -164,7 +160,7 @@ impl Review {
                                             } else {
                                                 format!(
                                                     "{since_changed} file{} changed since your last visit",
-                                                    if since_changed == 1 { "" } else { "s" }
+                                                    plural(since_changed)
                                                 )
                                             },
                                             showing_since,

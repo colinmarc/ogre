@@ -208,15 +208,22 @@ impl Store {
         })
     }
 
-    pub fn mark_all_seen(&self, pull: &PullRef, head_sha: &str) -> Result<()> {
+    /// Makes now, at `head_sha`, what later activity is compared against,
+    /// whether or not the pull request has been visited before. Returns the
+    /// visit as it now stands.
+    pub fn mark_all_seen(&self, pull: &PullRef, head_sha: &str) -> Result<Visit> {
         let key = pull.to_string();
-        let now = Timestamp::now().to_string();
+        let now = Timestamp::now();
         self.with(|c| {
             c.execute(
-                "UPDATE visits SET previous_opened_at = ?2, opened_at = ?2, previous_head_sha = ?3, head_sha = ?3 WHERE pull = ?1",
-                params![key, now, head_sha],
+                "INSERT INTO visits (pull, previous_opened_at, opened_at, previous_head_sha, head_sha) VALUES (?1, ?2, ?2, ?3, ?3)
+                 ON CONFLICT (pull) DO UPDATE SET previous_opened_at = ?2, opened_at = ?2, previous_head_sha = ?3, head_sha = ?3",
+                params![key, now.to_string(), head_sha],
             )?;
-            Ok(())
+            Ok(Visit {
+                previous_opened_at: Some(now),
+                previous_head_sha: Some(head_sha.to_string()),
+            })
         })
     }
 
@@ -520,6 +527,208 @@ mod tests {
         assert_eq!(drafts[0].start_line, Some(3));
         store.delete_draft(id)?;
         assert!(store.drafts(&pull())?.is_empty());
+        Ok(())
+    }
+
+    /// Pretend the current visit started `minutes` ago.
+    fn age_visit(store: &Store, minutes: i64) -> Result<Timestamp> {
+        let opened = Timestamp::now() - SignedDuration::from_mins(minutes);
+        store.with(|c| {
+            c.execute(
+                "UPDATE visits SET opened_at = ?1",
+                params![opened.to_string()],
+            )?;
+            Ok(())
+        })?;
+        Ok(opened)
+    }
+
+    #[test]
+    fn a_visit_after_a_break_rotates_the_previous_one() -> Result<()> {
+        let store = Store::open_in_memory()?;
+        store.record_visit(&pull(), "one")?;
+        let opened = age_visit(&store, 60)?;
+        let visit = store.record_visit(&pull(), "two")?;
+        assert_eq!(visit.previous_opened_at, Some(opened));
+        assert_eq!(visit.previous_head_sha.as_deref(), Some("one"));
+        let (_, head) = store.last_visit(&pull())?.unwrap();
+        assert_eq!(head.as_deref(), Some("two"));
+        Ok(())
+    }
+
+    #[test]
+    fn a_quick_return_keeps_the_previous_visit() -> Result<()> {
+        let store = Store::open_in_memory()?;
+        store.record_visit(&pull(), "one")?;
+        let first = age_visit(&store, 60)?;
+        store.record_visit(&pull(), "two")?;
+        age_visit(&store, 5)?;
+        let visit = store.record_visit(&pull(), "three")?;
+        assert_eq!(visit.previous_opened_at, Some(first));
+        assert_eq!(visit.previous_head_sha.as_deref(), Some("one"));
+        let (_, head) = store.last_visit(&pull())?.unwrap();
+        assert_eq!(head.as_deref(), Some("three"));
+        Ok(())
+    }
+
+    #[test]
+    fn touching_a_visit_moves_the_head_but_not_the_baseline() -> Result<()> {
+        let store = Store::open_in_memory()?;
+        store.record_visit(&pull(), "one")?;
+        let first = age_visit(&store, 60)?;
+        store.record_visit(&pull(), "two")?;
+        store.touch_visit(&pull(), "three")?;
+        age_visit(&store, 1)?;
+        let visit = store.record_visit(&pull(), "three")?;
+        assert_eq!(visit.previous_opened_at, Some(first));
+        assert_eq!(visit.previous_head_sha.as_deref(), Some("one"));
+        Ok(())
+    }
+
+    #[test]
+    fn marking_all_seen_resets_the_baseline_to_now() -> Result<()> {
+        let store = Store::open_in_memory()?;
+        store.record_visit(&pull(), "one")?;
+        age_visit(&store, 60)?;
+        store.record_visit(&pull(), "two")?;
+        let before = Timestamp::now();
+        let seen = store.mark_all_seen(&pull(), "two")?;
+        let visit = store.record_visit(&pull(), "two")?;
+        assert!(visit.previous_opened_at.is_some_and(|at| at >= before));
+        assert_eq!(visit.previous_opened_at, seen.previous_opened_at);
+        assert_eq!(visit.previous_head_sha.as_deref(), Some("two"));
+        assert_eq!(seen.previous_head_sha.as_deref(), Some("two"));
+
+        let unvisited = PullRef {
+            number: 2,
+            ..pull()
+        };
+        store.mark_all_seen(&unvisited, "head")?;
+        let (_, head) = store.last_visit(&unvisited)?.unwrap();
+        assert_eq!(head.as_deref(), Some("head"));
+        Ok(())
+    }
+
+    #[test]
+    fn mark_visited_creates_or_updates_a_visit() -> Result<()> {
+        let store = Store::open_in_memory()?;
+        assert!(store.last_visit(&pull())?.is_none());
+        store.mark_visited(&pull())?;
+        let (_, head) = store.last_visit(&pull())?.unwrap();
+        assert_eq!(head, None);
+        store.record_visit(&pull(), "one")?;
+        let old = age_visit(&store, 60)?;
+        store.mark_visited(&pull())?;
+        let (opened, head) = store.last_visit(&pull())?.unwrap();
+        assert!(opened > old);
+        assert_eq!(head.as_deref(), Some("one"));
+        Ok(())
+    }
+
+    #[test]
+    fn viewed_files_round_trip() -> Result<()> {
+        let store = Store::open_in_memory()?;
+        store.set_file_viewed(&pull(), "a.rs", "blob1", true)?;
+        store.set_file_viewed(&pull(), "b.rs", "blob2", true)?;
+        store.set_file_viewed(&pull(), "a.rs", "blob3", true)?;
+        let mut viewed: Vec<(String, String)> = store
+            .viewed_files(&pull())?
+            .into_iter()
+            .map(|v| (v.path, v.blob_sha))
+            .collect();
+        viewed.sort();
+        assert_eq!(
+            viewed,
+            vec![
+                ("a.rs".into(), "blob3".into()),
+                ("b.rs".into(), "blob2".into())
+            ]
+        );
+        store.set_file_viewed(&pull(), "a.rs", "blob3", false)?;
+        assert_eq!(store.viewed_files(&pull())?.len(), 1);
+        let other = PullRef {
+            number: 2,
+            ..pull()
+        };
+        assert!(store.viewed_files(&other)?.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn ignored_pulls_round_trip() -> Result<()> {
+        let store = Store::open_in_memory()?;
+        assert!(store.ignored()?.is_empty());
+        store.set_ignored(&pull(), true)?;
+        store.set_ignored(&pull(), true)?;
+        assert_eq!(store.ignored()?, HashSet::from(["o/r#1".to_string()]));
+        store.set_ignored(&pull(), false)?;
+        assert!(store.ignored()?.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn draft_review_round_trip_and_clear() -> Result<()> {
+        let store = Store::open_in_memory()?;
+        let empty = store.draft_review(&pull())?;
+        assert_eq!(
+            (empty.body.as_str(), empty.verdict),
+            ("", ReviewVerdict::Comment)
+        );
+        for verdict in [
+            ReviewVerdict::Approve,
+            ReviewVerdict::RequestChanges,
+            ReviewVerdict::Comment,
+        ] {
+            store.save_draft_review(
+                &pull(),
+                &DraftReview {
+                    body: "summary".into(),
+                    verdict,
+                },
+            )?;
+            let saved = store.draft_review(&pull())?;
+            assert_eq!((saved.body.as_str(), saved.verdict), ("summary", verdict));
+        }
+        let draft = DraftComment {
+            id: 0,
+            path: "a.rs".into(),
+            side: Side::Left,
+            start_line: None,
+            line: 9,
+            body: "left side".into(),
+            reply_to: Some("thread-1".into()),
+            created_at: Timestamp::now(),
+        };
+        store.insert_draft(&pull(), &draft)?;
+        let other = PullRef {
+            number: 2,
+            ..pull()
+        };
+        store.insert_draft(&other, &draft)?;
+        let saved = store.drafts(&pull())?;
+        assert_eq!(saved[0].side, Side::Left);
+        assert_eq!(saved[0].reply_to.as_deref(), Some("thread-1"));
+        assert_eq!(saved[0].start_line, None);
+        store.clear_drafts(&pull())?;
+        assert!(store.drafts(&pull())?.is_empty());
+        assert_eq!(store.draft_review(&pull())?.body, "");
+        assert_eq!(store.drafts(&other)?.len(), 1);
+        Ok(())
+    }
+
+    #[test]
+    fn reopening_a_store_keeps_its_data() -> Result<()> {
+        let dir = std::env::temp_dir().join(format!("ogre-store-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir)?;
+        let path = dir.join("ogre.sqlite");
+        {
+            let store = Store::open(&path)?;
+            store.set_diff_layout(DiffLayout::Unified)?;
+        }
+        let store = Store::open(&path)?;
+        assert_eq!(store.diff_layout()?, Some(DiffLayout::Unified));
+        drop(store);
+        std::fs::remove_dir_all(&dir)?;
         Ok(())
     }
 }

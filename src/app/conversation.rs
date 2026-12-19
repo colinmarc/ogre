@@ -10,8 +10,8 @@ use gpui_kit::{
 use jiff::Timestamp;
 
 use super::comments::avatar;
-use super::format::{first_line, relative, short_sha, split_path, truncate};
 use super::review::{Review, diff_side};
+use crate::format::{first_line, plural, relative, short_sha, split_path, truncate};
 use crate::model::{Comment, Commit, ForcePush, Review as PullReview, ReviewState, Thread};
 use crate::session::Revision;
 use crate::session::{self, TimelineItem};
@@ -119,7 +119,7 @@ impl Review {
         let Some(thread) = self.threads.get(thread_ix).cloned() else {
             return;
         };
-        if self.revision.is_some() {
+        if self.shown.is_some() {
             self.show_full_diff(cx);
         }
         match thread_target(&thread) {
@@ -373,7 +373,7 @@ impl Review {
                                 &format!(
                                     "pushed {} commit{}",
                                     commits.len(),
-                                    if commits.len() == 1 { "" } else { "s" }
+                                    plural(commits.len())
                                 ),
                                 &when,
                                 cx,

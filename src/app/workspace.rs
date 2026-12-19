@@ -40,7 +40,8 @@ pub struct Workspace {
     client: Client,
     store: Store,
     inbox: Entity<InboxView>,
-    reviews: Vec<(PullRef, Entity<Review>)>,
+    /// Open reviews, least recently shown first.
+    reviews: Vec<OpenReview>,
     current: Option<PullRef>,
     sidebar_visible: bool,
     sidebar_tab: SidebarTab,
@@ -51,6 +52,24 @@ pub struct Workspace {
 }
 
 const MAX_CACHED_REVIEWS: usize = 6;
+
+struct OpenReview {
+    reference: PullRef,
+    review: Entity<Review>,
+    _subscription: Subscription,
+}
+
+/// Adds handlers for actions that are forwarded to the review being shown,
+/// if any.
+macro_rules! review_actions {
+    ($element:expr, $cx:ident, {
+        $($action:ty => |$review:ident, $window:pat_param, $review_cx:ident| $body:expr),* $(,)?
+    }) => {
+        $element$(.on_action($cx.listener(|this, _: &$action, $window, cx| {
+            this.with_review(cx, |$review, $review_cx| $body)
+        })))*
+    };
+}
 
 impl Workspace {
     pub fn new(
@@ -103,14 +122,57 @@ impl Workspace {
         let current = self.current.as_ref()?;
         self.reviews
             .iter()
-            .find(|(reference, _)| reference == current)
-            .map(|(_, review)| review)
+            .find(|open| &open.reference == current)
+            .map(|open| &open.review)
+    }
+
+    fn is_current(&self, review: &Entity<Review>) -> bool {
+        self.current_review() == Some(review)
+    }
+
+    fn review_event(
+        &mut self,
+        review: &Entity<Review>,
+        event: &ReviewEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        // Reviews keep loading after you switch away from them. What they
+        // have to say about the window only counts while they are shown.
+        let current = self.is_current(review);
+        match event {
+            ReviewEvent::Status(text) if current => {
+                self.status = Some(text.clone());
+                cx.notify();
+            }
+            ReviewEvent::Title(title) if current => {
+                window.set_window_title(&format!("{title} — ogre"));
+            }
+            ReviewEvent::ShowConversation if current => self.show_tab(SidebarTab::Conversation, cx),
+            ReviewEvent::CloseDialog if current => window.close_dialog(cx),
+            ReviewEvent::Status(_)
+            | ReviewEvent::Title(_)
+            | ReviewEvent::ShowConversation
+            | ReviewEvent::CloseDialog => {}
+            ReviewEvent::Notify(text) => window.push_notification(text.clone(), cx),
+            ReviewEvent::Changed => cx.notify(),
+        }
     }
 
     pub fn open_pull(&mut self, reference: PullRef, window: &mut Window, cx: &mut Context<Self>) {
-        if let Some(ix) = self.reviews.iter().position(|(r, _)| r == &reference) {
-            let entry = self.reviews.remove(ix);
-            self.reviews.push(entry);
+        if let Some(ix) = self
+            .reviews
+            .iter()
+            .position(|open| open.reference == reference)
+        {
+            let open = self.reviews.remove(ix);
+            let review = open.review.read(cx);
+            self.status = None;
+            window.set_window_title(&match review.window_title() {
+                Some(title) => format!("{title} — ogre"),
+                None => "ogre".to_string(),
+            });
+            self.reviews.push(open);
         } else {
             let review = cx.new(|cx| {
                 Review::new(
@@ -121,24 +183,18 @@ impl Workspace {
                     cx,
                 )
             });
-            self._subscriptions.push(cx.subscribe_in(
+            let subscription = cx.subscribe_in(
                 &review,
                 window,
-                |this, _, event: &ReviewEvent, window, cx| match event {
-                    ReviewEvent::Status(text) => {
-                        this.status = Some(text.clone());
-                        cx.notify();
-                    }
-                    ReviewEvent::Notify(text) => window.push_notification(text.clone(), cx),
-                    ReviewEvent::Title(title) => {
-                        window.set_window_title(&format!("{title} — ogre"));
-                    }
-                    ReviewEvent::Changed => cx.notify(),
-                    ReviewEvent::CloseDialog => window.close_dialog(cx),
-                    ReviewEvent::ShowConversation => this.show_tab(SidebarTab::Conversation, cx),
+                |this, review, event: &ReviewEvent, window, cx| {
+                    this.review_event(review, event, window, cx)
                 },
-            ));
-            self.reviews.push((reference.clone(), review));
+            );
+            self.reviews.push(OpenReview {
+                reference: reference.clone(),
+                review,
+                _subscription: subscription,
+            });
             if self.reviews.len() > MAX_CACHED_REVIEWS {
                 self.reviews.remove(0);
             }
@@ -147,9 +203,13 @@ impl Workspace {
         self.sidebar_tab = SidebarTab::Files;
         self.inbox
             .update(cx, |inbox, cx| inbox.set_current(Some(reference), cx));
-        if let Some(review) = self.current_review() {
-            review.update(cx, |review, cx| review.focus_diff(window, cx));
-        }
+        let zen = self.zen;
+        self.with_review(cx, |review, cx| {
+            if zen {
+                review.set_zen(true, cx);
+            }
+            review.focus_diff(window, cx)
+        });
         cx.notify();
     }
 
@@ -222,8 +282,7 @@ impl Workspace {
         let handled = review.update(cx, |review, cx| review.escape(window, cx));
         if !handled {
             if self.zen {
-                self.zen = false;
-                cx.notify();
+                self.toggle_zen(window, cx);
             } else {
                 self.close_review(window, cx);
             }
@@ -269,6 +328,11 @@ impl Workspace {
         } else {
             self.with_review(cx, |review, cx| review.focus_diff(window, cx));
         }
+    }
+
+    fn mark_inbox_read(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.inbox.update(cx, |inbox, cx| inbox.mark_all_read(cx));
+        window.push_notification("Inbox marked as read", cx);
     }
 
     fn refresh(&mut self, cx: &mut Context<Self>) {
@@ -385,8 +449,7 @@ impl Workspace {
                                     Some(CONTEXT),
                                 )
                                 .on_click(cx.listener(|this, _, window, cx| {
-                                    this.inbox.update(cx, |inbox, cx| inbox.mark_all_read(cx));
-                                    window.push_notification("Inbox marked as read", cx);
+                                    this.mark_inbox_read(window, cx)
                                 })),
                         )
                     })
@@ -472,9 +535,7 @@ impl Workspace {
                                             Some(CONTEXT),
                                         )
                                         .on_click(cx.listener(|this, _, window, cx| {
-                                            this.inbox
-                                                .update(cx, |inbox, cx| inbox.mark_all_read(cx));
-                                            window.push_notification("Inbox marked as read", cx);
+                                            this.mark_inbox_read(window, cx)
                                         })),
                                 ),
                         )
@@ -531,7 +592,7 @@ impl Render for Workspace {
             .map(|review| review.read(cx).status_line())
             .unwrap_or_default();
         let sidebar_visible = self.sidebar_visible && !self.zen && self.current.is_some();
-        v_flex()
+        let root = v_flex()
             .id("ogre")
             .key_context(CONTEXT)
             .track_focus(&self.focus_handle)
@@ -560,76 +621,6 @@ impl Render for Workspace {
             )
             .on_action(cx.listener(|this, _: &Refresh, _, cx| this.refresh(cx)))
             .on_action(cx.listener(|this, _: &Escape, window, cx| this.escape(window, cx)))
-            .on_action(cx.listener(|this, _: &NextFile, _, cx| {
-                this.with_review(cx, |r, cx| r.move_file(1, cx))
-            }))
-            .on_action(cx.listener(|this, _: &PreviousFile, _, cx| {
-                this.with_review(cx, |r, cx| r.move_file(-1, cx))
-            }))
-            .on_action(cx.listener(|this, _: &NextChange, _, cx| {
-                this.with_review(cx, |r, cx| r.next_change(cx))
-            }))
-            .on_action(cx.listener(|this, _: &PreviousChange, _, cx| {
-                this.with_review(cx, |r, cx| r.previous_change(cx))
-            }))
-            .on_action(cx.listener(|this, _: &NextThread, _, cx| {
-                this.with_review(cx, |r, cx| r.move_thread(1, cx))
-            }))
-            .on_action(cx.listener(|this, _: &PreviousThread, _, cx| {
-                this.with_review(cx, |r, cx| r.move_thread(-1, cx))
-            }))
-            .on_action(cx.listener(|this, _: &ToggleViewed, _, cx| {
-                this.with_review(cx, |r, cx| r.toggle_viewed(cx))
-            }))
-            .on_action(cx.listener(|this, _: &CommentOnSelection, window, cx| {
-                this.with_review(cx, |r, cx| r.comment_on_selection(window, cx))
-            }))
-            .on_action(cx.listener(|this, _: &SplitMode, _, cx| {
-                this.with_review(cx, |r, cx| r.set_split(true, cx))
-            }))
-            .on_action(cx.listener(|this, _: &UnifiedMode, _, cx| {
-                this.with_review(cx, |r, cx| r.set_split(false, cx))
-            }))
-            .on_action(cx.listener(|this, _: &ToggleMarkdownPreview, _, cx| {
-                this.with_review(cx, |r, cx| r.toggle_markdown_preview(cx))
-            }))
-            .on_action(cx.listener(|this, _: &ToggleWrap, _, cx| {
-                this.with_review(cx, |r, cx| r.toggle_wrap(cx))
-            }))
-            .on_action(cx.listener(|this, _: &ToggleLineNumbers, _, cx| {
-                this.with_review(cx, |r, cx| r.toggle_line_numbers(cx))
-            }))
-            .on_action(cx.listener(|this, _: &ExpandContext, _, cx| {
-                this.with_review(cx, |r, cx| r.expand_context(true, cx))
-            }))
-            .on_action(cx.listener(|this, _: &CollapseContext, _, cx| {
-                this.with_review(cx, |r, cx| r.expand_context(false, cx))
-            }))
-            .on_action(cx.listener(|this, _: &InlineWords, _, cx| {
-                this.with_review(cx, |r, cx| {
-                    r.set_inline_unit(Some(DiffInlineUnit::Word), cx)
-                })
-            }))
-            .on_action(cx.listener(|this, _: &InlineCharacters, _, cx| {
-                this.with_review(cx, |r, cx| {
-                    r.set_inline_unit(Some(DiffInlineUnit::Character), cx)
-                })
-            }))
-            .on_action(cx.listener(|this, _: &InlineLines, _, cx| {
-                this.with_review(cx, |r, cx| r.set_inline_unit(None, cx))
-            }))
-            .on_action(cx.listener(|this, _: &ContextThree, _, cx| {
-                this.with_review(cx, |r, cx| r.set_context_lines(Some(3), cx))
-            }))
-            .on_action(cx.listener(|this, _: &ContextTen, _, cx| {
-                this.with_review(cx, |r, cx| r.set_context_lines(Some(10), cx))
-            }))
-            .on_action(cx.listener(|this, _: &ContextAll, _, cx| {
-                this.with_review(cx, |r, cx| r.set_context_lines(None, cx))
-            }))
-            .on_action(cx.listener(|this, _: &ToggleRebased, _, cx| {
-                this.with_review(cx, |r, cx| r.toggle_rebased(cx))
-            }))
             .on_action(cx.listener(|this, _: &IgnorePull, window, cx| {
                 if this.sidebar_tab == SidebarTab::Inbox
                     || this.inbox.read(cx).focus_handle(cx).is_focused(window)
@@ -642,85 +633,26 @@ impl Render for Workspace {
                 this.inbox
                     .update(cx, |inbox, cx| inbox.toggle_show_ignored(cx))
             }))
-            .on_action(cx.listener(|this, _: &Find, window, cx| {
-                this.with_review(cx, |r, cx| r.open_search(window, cx))
-            }))
-            .on_action(cx.listener(|this, _: &DiscardReview, window, cx| {
-                this.with_review(cx, |r, cx| r.discard_review(window, cx))
-            }))
-            .on_action(cx.listener(|this, _: &NextCommit, window, cx| {
-                this.with_review(cx, |r, cx| r.step_commit(1, window, cx))
-            }))
-            .on_action(cx.listener(|this, _: &PreviousCommit, window, cx| {
-                this.with_review(cx, |r, cx| r.step_commit(-1, window, cx))
-            }))
-            .on_action(cx.listener(|this, _: &ToggleSinceLastVisit, window, cx| {
-                this.with_review(cx, |r, cx| r.toggle_since_last_visit(window, cx))
-            }))
             .on_action(cx.listener(|this, _: &CloseReview, window, cx| {
                 if this.current.is_some() {
                     this.close_review(window, cx);
                 }
             }))
             .on_action(cx.listener(|this, _: &OpenConfig, window, cx| this.open_config(window, cx)))
-            .on_action(cx.listener(|this, _: &MarkInboxRead, window, cx| {
-                this.inbox.update(cx, |inbox, cx| inbox.mark_all_read(cx));
-                window.push_notification("Inbox marked as read", cx);
-            }))
+            .on_action(
+                cx.listener(|this, _: &MarkInboxRead, window, cx| this.mark_inbox_read(window, cx)),
+            )
             .on_action(cx.listener(|this, _: &ListUp, window, cx| this.list_move(-1, window, cx)))
             .on_action(cx.listener(|this, _: &ListDown, window, cx| this.list_move(1, window, cx)))
             .on_action(
                 cx.listener(|this, _: &ListConfirm, window, cx| this.list_confirm(window, cx)),
             )
-            .on_action(cx.listener(|this, _: &ToggleHeader, _, cx| {
-                this.with_review(cx, |r, cx| r.toggle_header(cx))
-            }))
-            .on_action(cx.listener(|this, _: &SubmitReview, window, cx| {
-                this.with_review(cx, |r, cx| r.open_submit_dialog(None, window, cx))
-            }))
-            .on_action(cx.listener(|this, _: &SubmitApprove, window, cx| {
-                this.with_review(cx, |r, cx| {
-                    r.open_submit_dialog(Some(ReviewVerdict::Approve), window, cx)
-                })
-            }))
-            .on_action(cx.listener(|this, _: &SubmitRequestChanges, window, cx| {
-                this.with_review(cx, |r, cx| {
-                    r.open_submit_dialog(Some(ReviewVerdict::RequestChanges), window, cx)
-                })
-            }))
-            .on_action(cx.listener(|this, _: &MarkAllSeen, _, cx| {
-                this.with_review(cx, |r, cx| r.mark_all_seen(cx))
-            }))
-            .on_action(cx.listener(|this, _: &OpenInBrowser, _, cx| {
-                this.with_review(cx, |r, cx| r.open_in_browser(cx))
-            }))
             .on_action(cx.listener(|this, _: &CopyPullUrl, window, cx| {
                 if let Some(review) = this.current_review() {
                     let url = review.read(cx).url();
                     cx.write_to_clipboard(ClipboardItem::new_string(url));
                     window.push_notification("Pull request URL copied", cx);
                 }
-            }))
-            .on_action(cx.listener(|this, _: &GoToDefinition, window, cx| {
-                this.with_review(cx, |r, cx| r.go_to_definition(window, cx))
-            }))
-            .on_action(cx.listener(|this, _: &FindReferences, window, cx| {
-                this.with_review(cx, |r, cx| r.find_references(window, cx))
-            }))
-            .on_action(cx.listener(|this, _: &ShowHover, window, cx| {
-                this.with_review(cx, |r, cx| r.show_hover(window, cx))
-            }))
-            .on_action(cx.listener(|this, _: &StartLanguageServer, _, cx| {
-                this.with_review(cx, |r, cx| r.start_language_server(cx))
-            }))
-            .on_action(cx.listener(|this, _: &ClosePeek, window, cx| {
-                this.with_review(cx, |r, cx| r.close_peek(window, cx))
-            }))
-            .on_action(cx.listener(|this, _: &Back, window, cx| {
-                this.with_review(cx, |r, cx| r.back(window, cx))
-            }))
-            .on_action(cx.listener(|this, _: &FocusDiff, window, cx| {
-                this.with_review(cx, |r, cx| r.focus_diff(window, cx))
             }))
             .on_action(cx.listener(|_, _: &LightAppearance, _, cx| {
                 set_appearance(crate::config::Appearance::Light, cx);
@@ -730,8 +662,50 @@ impl Render for Workspace {
             }))
             .on_action(cx.listener(|_, _: &SystemAppearance, _, cx| {
                 set_appearance(crate::config::Appearance::System, cx);
-            }))
-            .child(TitleBar::new().child(self.render_title(cx)))
+            }));
+        let root = review_actions!(root, cx, {
+            NextFile => |r, _, cx| r.move_file(1, cx),
+            PreviousFile => |r, _, cx| r.move_file(-1, cx),
+            NextChange => |r, _, cx| r.next_change(cx),
+            PreviousChange => |r, _, cx| r.previous_change(cx),
+            NextThread => |r, _, cx| r.move_thread(1, cx),
+            PreviousThread => |r, _, cx| r.move_thread(-1, cx),
+            ToggleViewed => |r, _, cx| r.toggle_viewed(cx),
+            CommentOnSelection => |r, window, cx| r.comment_on_selection(window, cx),
+            SplitMode => |r, _, cx| r.set_split(true, cx),
+            UnifiedMode => |r, _, cx| r.set_split(false, cx),
+            ToggleMarkdownPreview => |r, _, cx| r.toggle_markdown_preview(cx),
+            ToggleWrap => |r, _, cx| r.toggle_wrap(cx),
+            ToggleLineNumbers => |r, _, cx| r.toggle_line_numbers(cx),
+            ExpandContext => |r, _, cx| r.expand_context(true, cx),
+            CollapseContext => |r, _, cx| r.expand_context(false, cx),
+            InlineWords => |r, _, cx| r.set_inline_unit(Some(DiffInlineUnit::Word), cx),
+            InlineCharacters => |r, _, cx| r.set_inline_unit(Some(DiffInlineUnit::Character), cx),
+            InlineLines => |r, _, cx| r.set_inline_unit(None, cx),
+            ContextThree => |r, _, cx| r.set_context_lines(Some(3), cx),
+            ContextTen => |r, _, cx| r.set_context_lines(Some(10), cx),
+            ContextAll => |r, _, cx| r.set_context_lines(None, cx),
+            ToggleRebased => |r, _, cx| r.toggle_rebased(cx),
+            Find => |r, window, cx| r.open_search(window, cx),
+            DiscardReview => |r, window, cx| r.discard_review(window, cx),
+            NextCommit => |r, window, cx| r.step_commit(1, window, cx),
+            PreviousCommit => |r, window, cx| r.step_commit(-1, window, cx),
+            ToggleSinceLastVisit => |r, window, cx| r.toggle_since_last_visit(window, cx),
+            ToggleHeader => |r, _, cx| r.toggle_header(cx),
+            SubmitReview => |r, window, cx| r.open_submit_dialog(None, window, cx),
+            SubmitApprove => |r, window, cx| r.open_submit_dialog(Some(ReviewVerdict::Approve), window, cx),
+            SubmitRequestChanges => |r, window, cx| r.open_submit_dialog(Some(ReviewVerdict::RequestChanges), window, cx),
+            MarkAllSeen => |r, _, cx| r.mark_all_seen(cx),
+            OpenInBrowser => |r, _, cx| r.open_in_browser(cx),
+            GoToDefinition => |r, window, cx| r.go_to_definition(window, cx),
+            FindReferences => |r, window, cx| r.find_references(window, cx),
+            ShowHover => |r, window, cx| r.show_hover(window, cx),
+            StartLanguageServer => |r, _, cx| r.start_language_server(cx),
+            ClosePeek => |r, window, cx| r.close_peek(window, cx),
+            Back => |r, window, cx| r.back(window, cx),
+            FocusDiff => |r, window, cx| r.focus_diff(window, cx),
+        });
+        root.child(TitleBar::new().child(self.render_title(cx)))
             .child(
                 div().flex_1().min_h_0().child(
                     h_resizable(if sidebar_visible {

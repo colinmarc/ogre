@@ -1,3 +1,4 @@
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use gpui_kit::component::{
@@ -13,12 +14,67 @@ use gpui_kit::{
 
 use super::comments::avatar;
 use super::files::counts;
-use super::format::{relative, short_sha};
 use super::review::{Review, ReviewEvent};
+use crate::format::{count, plural, relative, short_sha};
 use crate::model::ChangedFile;
 use crate::session::{self, Revision, RevisionDiff};
 
+/// A revision shown in place of the full diff.
+pub struct ShownRevision {
+    pub revision: Revision,
+    /// The files it changes, as far as is known yet.
+    pub files: Arc<Vec<ChangedFile>>,
+    /// Its diff: GitHub's while `loading`, then the one computed from the
+    /// files' contents.
+    pub diff: Option<Arc<RevisionDiff>>,
+    pub loading: bool,
+}
+
+impl ShownRevision {
+    fn loading(revision: Revision) -> Self {
+        Self {
+            revision,
+            files: Arc::default(),
+            diff: None,
+            loading: true,
+        }
+    }
+}
+
+/// Computed revision diffs by the commits they span, and which are on
+/// their way.
+#[derive(Default)]
+pub struct RevisionCache {
+    ready: HashMap<(String, String), Arc<RevisionDiff>>,
+    loading: HashSet<(String, String)>,
+}
+
+impl RevisionCache {
+    pub fn get(&self, key: &(String, String)) -> Option<Arc<RevisionDiff>> {
+        self.ready.get(key).cloned()
+    }
+
+    pub fn insert(&mut self, key: (String, String), diff: Arc<RevisionDiff>) {
+        self.ready.insert(key, diff);
+    }
+
+    /// Claims `key` for loading. False if it is ready, or already claimed.
+    fn start(&mut self, key: &(String, String)) -> bool {
+        !self.ready.contains_key(key) && self.loading.insert(key.clone())
+    }
+
+    /// Releases the claim on `key`, however the load went.
+    fn finish(&mut self, key: &(String, String)) {
+        self.loading.remove(key);
+    }
+}
+
 impl Review {
+    /// The revision shown in place of the full diff, if any.
+    pub fn revision(&self) -> Option<&Revision> {
+        self.shown.as_ref().map(|shown| &shown.revision)
+    }
+
     pub fn revisions(&self) -> Vec<Revision> {
         let Some(loaded) = &self.loaded else {
             return Vec::new();
@@ -57,7 +113,7 @@ impl Review {
         let Some(head) = self.head_sha().map(str::to_string) else {
             return;
         };
-        if self.revision.as_ref() == Some(&revision) {
+        if self.revision() == Some(&revision) {
             return;
         }
         let Some((from, to)) = revision.range(&head) else {
@@ -73,19 +129,13 @@ impl Review {
             return;
         }
         self.lsp.dismiss_hover(cx);
-        self.revision = Some(revision.clone());
         self.selected_file = None;
         self.diff
             .update(cx, |state, cx| state.set_selected_lines(None, cx));
-        match self
-            .revision_cache
-            .get(&(from.clone(), to.clone()))
-            .cloned()
-        {
+        match self.revision_cache.get(&(from.clone(), to.clone())) {
             Some(diff) => self.install_revision(&revision, diff, cx),
             None => {
-                self.revision_loading = true;
-                self.revision_files = Arc::default();
+                self.shown = Some(ShownRevision::loading(revision.clone()));
                 self.replace_diff("", None, cx);
                 cx.emit(ReviewEvent::Status(format!(
                     "Comparing {}…",
@@ -100,7 +150,7 @@ impl Review {
     }
 
     pub fn exit_revision(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.revision.is_none() {
+        if self.shown.is_none() {
             return;
         }
         self.show_full_diff(cx);
@@ -112,9 +162,11 @@ impl Review {
 
     pub fn toggle_rebased(&mut self, cx: &mut Context<Self>) {
         self.show_rebased = !self.show_rebased;
-        if let (Some(revision), Some(diff)) = (self.revision.clone(), self.revision_diff.clone())
+        if let Some(shown) = &self.shown
+            && let Some(diff) = shown.diff.clone()
             && diff.without_rebased.is_some()
         {
+            let revision = shown.revision.clone();
             self.install_revision(&revision, diff, cx);
         }
         cx.notify();
@@ -127,7 +179,7 @@ impl Review {
         if !self.show_rebased {
             return Vec::new();
         }
-        let Some(diff) = &self.revision_diff else {
+        let Some(diff) = self.shown.as_ref().and_then(|shown| shown.diff.as_ref()) else {
             return Vec::new();
         };
         let wash = cx.theme().background.opacity(0.6);
@@ -148,10 +200,7 @@ impl Review {
     }
 
     pub(super) fn show_full_diff(&mut self, cx: &mut Context<Self>) {
-        self.revision = None;
-        self.revision_loading = false;
-        self.revision_files = Arc::default();
-        self.revision_diff = None;
+        self.shown = None;
         let patch = if self.full_context {
             session::full_patch(self.pull_files(), &self.sources)
         } else {
@@ -169,7 +218,7 @@ impl Review {
         if commits.is_empty() {
             return;
         }
-        let current = match &self.revision {
+        let current = match self.revision() {
             Some(Revision::Commit { index, .. }) => Some(*index),
             _ => None,
         };
@@ -195,8 +244,7 @@ impl Review {
     pub fn move_revision(&mut self, direction: isize, window: &mut Window, cx: &mut Context<Self>) {
         let revisions = self.revisions();
         let current = self
-            .revision
-            .as_ref()
+            .revision()
             .and_then(|current| revisions.iter().position(|r| r == current))
             .map(|ix| ix + 1)
             .unwrap_or(0);
@@ -248,7 +296,7 @@ impl Review {
         cx: &mut Context<Self>,
     ) {
         let key = (from.clone(), to.clone());
-        if self.revision_cache.contains_key(&key) || !self.revision_inflight.insert(key.clone()) {
+        if !self.revision_cache.start(&key) {
             return;
         }
         let Some(loaded) = self.loaded.clone() else {
@@ -281,7 +329,7 @@ impl Review {
                 Ok(listing) => (listing.files, listing.upstream),
                 Err(error) => {
                     let _ = this.update(cx, |this, cx| {
-                        this.revision_inflight.remove(&key);
+                        this.revision_cache.finish(&key);
                         this.revision_failed(&revision, error, cx);
                     });
                     return;
@@ -298,9 +346,11 @@ impl Review {
                     ..RevisionDiff::default()
                 });
                 let _ = this.update(cx, |this, cx| {
-                    if this.generation == generation && this.revision.as_ref() == Some(&revision) {
+                    if this.generation == generation && this.revision() == Some(&revision) {
                         this.install_revision(&revision, preview, cx);
-                        this.revision_loading = true;
+                        if let Some(shown) = &mut this.shown {
+                            shown.loading = true;
+                        }
                     }
                 });
             }
@@ -317,7 +367,7 @@ impl Review {
                 .await
             };
             let _ = this.update(cx, |this, cx| {
-                this.revision_inflight.remove(&key);
+                this.revision_cache.finish(&key);
                 if this.generation != generation {
                     return;
                 }
@@ -325,7 +375,7 @@ impl Review {
                     Ok(diff) => {
                         let diff = Arc::new(diff);
                         this.revision_cache.insert(key, diff.clone());
-                        if this.revision.as_ref() == Some(&revision) {
+                        if this.revision() == Some(&revision) {
                             this.install_revision(&revision, diff, cx);
                         }
                     }
@@ -343,8 +393,10 @@ impl Review {
         cx: &mut Context<Self>,
     ) {
         log::warn!("comparing {}: {error:#}", revision.title());
-        if self.revision.as_ref() == Some(revision) {
-            self.revision_loading = false;
+        if let Some(shown) = &mut self.shown
+            && shown.revision == *revision
+        {
+            shown.loading = false;
             cx.emit(ReviewEvent::Notify(format!("Comparing failed: {error:#}")));
             cx.notify();
         }
@@ -356,18 +408,17 @@ impl Review {
         diff: Arc<RevisionDiff>,
         cx: &mut Context<Self>,
     ) {
-        self.revision_loading = false;
-        match (&diff.without_rebased, self.show_rebased) {
-            (Some((files, patch)), false) => {
-                self.revision_files = Arc::new(files.clone());
-                self.replace_diff(patch, None, cx);
-            }
-            _ => {
-                self.revision_files = Arc::new(diff.files.clone());
-                self.replace_diff(&diff.patch, None, cx);
-            }
-        }
-        self.revision_diff = Some(diff.clone());
+        let (files, patch) = match (&diff.without_rebased, self.show_rebased) {
+            (Some((files, patch)), false) => (files, patch),
+            _ => (&diff.files, &diff.patch),
+        };
+        self.shown = Some(ShownRevision {
+            revision: revision.clone(),
+            files: Arc::new(files.clone()),
+            diff: Some(diff.clone()),
+            loading: false,
+        });
+        self.replace_diff(patch, None, cx);
         if self.selected_file.is_none() {
             self.selected_file = diff.files.first().map(|f| f.path.clone().into());
         }
@@ -375,13 +426,14 @@ impl Review {
             "Showing {} · {} file{}",
             revision.title(),
             diff.files.len(),
-            if diff.files.len() == 1 { "" } else { "s" }
+            plural(diff.files.len())
         )));
         cx.notify();
     }
 
     pub fn render_revision_banner(&self, cx: &Context<Self>) -> Option<AnyElement> {
-        let revision = self.revision.clone()?;
+        let shown = self.shown.as_ref()?;
+        let revision = shown.revision.clone();
         let head = self.head_sha()?.to_string();
         let (from, to) = revision.range(&head)?;
         let primary = cx.theme().primary;
@@ -413,20 +465,14 @@ impl Review {
         let detail = match &revision {
             Revision::Commit { commit, .. } => commit.headline.clone(),
             Revision::Push { author, count, .. } => {
-                format!(
-                    "{count} commit{} by {author}",
-                    if *count == 1 { "" } else { "s" }
-                )
+                format!("{count} commit{} by {author}", plural(*count))
             }
             Revision::ForcePush(push) => format!("by {} {}", push.actor, relative(push.at)),
             Revision::SinceLastVisit { .. } => String::new(),
         };
-        let (additions, deletions) = self
-            .revision_files
-            .iter()
-            .fold((0, 0), |(a, d), f: &ChangedFile| {
-                (a + f.additions, d + f.deletions)
-            });
+        let (additions, deletions) = shown.files.iter().fold((0, 0), |(a, d), f: &ChangedFile| {
+            (a + f.additions, d + f.deletions)
+        });
         let is_commit = matches!(revision, Revision::Commit { .. });
         Some(
             h_flex()
@@ -464,7 +510,7 @@ impl Review {
                             short_sha(&to).to_string()
                         }),
                 )
-                .child(if self.revision_loading {
+                .child(if shown.loading {
                     h_flex()
                         .flex_none()
                         .gap_1p5()
@@ -473,7 +519,7 @@ impl Review {
                         .child(super::loading::small("revision-comparing", cx))
                         .child("Comparing…")
                         .into_any_element()
-                } else if self.revision_files.is_empty() {
+                } else if shown.files.is_empty() {
                     div()
                         .flex_none()
                         .text_xs()
@@ -486,21 +532,14 @@ impl Review {
                         .gap_2()
                         .text_xs()
                         .text_color(muted)
-                        .child(format!(
-                            "{} file{}",
-                            self.revision_files.len(),
-                            if self.revision_files.len() == 1 {
-                                ""
-                            } else {
-                                "s"
-                            }
-                        ))
+                        .child(count(shown.files.len(), "file"))
                         .child(counts(additions, deletions, cx))
                         .into_any_element()
                 })
                 .child(div().flex_1())
                 .when_some(
-                    self.revision_diff
+                    shown
+                        .diff
                         .as_ref()
                         .filter(|diff| diff.rebased_lines > 0)
                         .map(|diff| diff.rebased_lines),
@@ -513,12 +552,12 @@ impl Review {
                                 .label(if self.show_rebased {
                                     format!(
                                         "Hide {rebased} rebased line{}",
-                                        if rebased == 1 { "" } else { "s" }
+                                        plural(rebased)
                                     )
                                 } else {
                                     format!(
                                         "{rebased} rebased line{} hidden",
-                                        if rebased == 1 { "" } else { "s" }
+                                        plural(rebased)
                                     )
                                 })
                                 .tooltip(if self.show_rebased {
@@ -619,7 +658,7 @@ impl Review {
                     .px_2()
                     .gap_2()
                     .text_sm(),
-                self.revision.is_none(),
+                self.shown.is_none(),
             )
             .child(
                 Icon::new(gpui_kit::assets::IconName::GitCompareArrows)
@@ -627,10 +666,13 @@ impl Review {
                     .text_color(muted),
             )
             .child(div().flex_1().min_w_0().truncate().child("All changes"))
-            .child(div().flex_none().text_xs().text_color(muted).child(format!(
-                "{commit_count} commit{}",
-                if commit_count == 1 { "" } else { "s" }
-            )))
+            .child(
+                div()
+                    .flex_none()
+                    .text_xs()
+                    .text_color(muted)
+                    .child(count(commit_count, "commit")),
+            )
             .child(counts(additions, deletions, cx))
             .on_click(cx.listener(|this, _, window, cx| this.exit_revision(window, cx)))
             .into_any_element(),
@@ -638,122 +680,125 @@ impl Review {
         let mut in_commits = false;
         let mut in_revisions = false;
         for (ix, revision) in revisions.iter().enumerate() {
-            let selected = self.revision.as_ref() == Some(revision);
+            let selected = self.revision() == Some(revision);
             let id = gpui_kit::SharedString::from(format!("revision-{ix}"));
-            let row =
-                match revision {
-                    Revision::Commit { commit, .. } => {
-                        if !in_commits {
-                            in_commits = true;
-                            rows.push(section("Commits").into_any_element());
-                        }
-                        selected_row(
-                            h_flex().id(id).h_7().mx_1().px_2().gap_2().text_sm(),
-                            selected,
-                        )
-                        .child(avatar(&commit.author, commit.author_avatar.as_deref(), cx))
-                        .child(
-                            div()
-                                .flex_1()
-                                .min_w_0()
-                                .truncate()
-                                .child(commit.headline.clone()),
-                        )
-                        .child(
-                            div()
-                                .flex_none()
-                                .text_xs()
-                                .font_family(mono.clone())
-                                .text_color(muted)
-                                .child(commit.short_sha().to_string()),
-                        )
-                        .child(
-                            div()
-                                .flex_none()
-                                .text_xs()
-                                .text_color(muted)
-                                .child(relative(commit.date)),
-                        )
+            let row = match revision {
+                Revision::Commit { commit, .. } => {
+                    if !in_commits {
+                        in_commits = true;
+                        rows.push(section("Commits").into_any_element());
                     }
-                    Revision::SinceLastVisit { from } => {
-                        if !in_revisions {
-                            in_revisions = true;
-                            rows.push(section("Revisions").into_any_element());
-                        }
-                        let files = self.since.as_ref().map(|since| since.files.len());
-                        selected_row(
-                            h_flex().id(id).h_7().mx_1().px_2().gap_2().text_sm(),
-                            selected,
-                        )
-                        .child(
-                            Icon::new(gpui_kit::assets::IconName::GitCompareArrows)
-                                .xsmall()
-                                .text_color(cx.theme().primary),
-                        )
-                        .child(
-                            div()
-                                .flex_1()
-                                .min_w_0()
-                                .truncate()
-                                .child("Since your last visit"),
-                        )
-                        .child(
-                            div()
-                                .flex_none()
-                                .text_xs()
-                                .font_family(mono.clone())
-                                .text_color(muted)
-                                .child(format!("{} → head", short_sha(from))),
-                        )
-                        .when_some(files, |this, files| {
-                            this.child(div().flex_none().text_xs().text_color(muted).child(
-                                format!("{files} file{}", if files == 1 { "" } else { "s" }),
-                            ))
-                        })
+                    selected_row(
+                        h_flex().id(id).h_7().mx_1().px_2().gap_2().text_sm(),
+                        selected,
+                    )
+                    .child(avatar(&commit.author, commit.author_avatar.as_deref(), cx))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
+                            .child(commit.headline.clone()),
+                    )
+                    .child(
+                        div()
+                            .flex_none()
+                            .text_xs()
+                            .font_family(mono.clone())
+                            .text_color(muted)
+                            .child(commit.short_sha().to_string()),
+                    )
+                    .child(
+                        div()
+                            .flex_none()
+                            .text_xs()
+                            .text_color(muted)
+                            .child(relative(commit.date)),
+                    )
+                }
+                Revision::SinceLastVisit { from } => {
+                    if !in_revisions {
+                        in_revisions = true;
+                        rows.push(section("Revisions").into_any_element());
                     }
-                    Revision::ForcePush(push) => {
-                        if !in_revisions {
-                            in_revisions = true;
-                            rows.push(section("Revisions").into_any_element());
-                        }
-                        selected_row(
-                            h_flex().id(id).h_7().mx_1().px_2().gap_2().text_sm(),
-                            selected,
-                        )
-                        .child(
-                            Icon::new(gpui_kit::assets::IconName::Zap)
-                                .xsmall()
-                                .text_color(cx.theme().warning),
-                        )
-                        .child(
-                            div()
-                                .flex_1()
-                                .min_w_0()
-                                .truncate()
-                                .child(push.actor.clone()),
-                        )
-                        .child(
-                            div()
-                                .flex_none()
-                                .text_xs()
-                                .font_family(mono.clone())
-                                .text_color(muted)
-                                .child(format!(
-                                    "{} → {}",
-                                    short_sha(&push.before),
-                                    short_sha(&push.after)
-                                )),
-                        )
-                        .child(
+                    let files = self.since.as_ref().map(|since| since.files.len());
+                    selected_row(
+                        h_flex().id(id).h_7().mx_1().px_2().gap_2().text_sm(),
+                        selected,
+                    )
+                    .child(
+                        Icon::new(gpui_kit::assets::IconName::GitCompareArrows)
+                            .xsmall()
+                            .text_color(cx.theme().primary),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
+                            .child("Since your last visit"),
+                    )
+                    .child(
+                        div()
+                            .flex_none()
+                            .text_xs()
+                            .font_family(mono.clone())
+                            .text_color(muted)
+                            .child(format!("{} → head", short_sha(from))),
+                    )
+                    .when_some(files, |this, files| {
+                        this.child(
                             div()
                                 .flex_none()
                                 .text_xs()
                                 .text_color(muted)
-                                .child(relative(push.at)),
+                                .child(count(files, "file")),
                         )
+                    })
+                }
+                Revision::ForcePush(push) => {
+                    if !in_revisions {
+                        in_revisions = true;
+                        rows.push(section("Revisions").into_any_element());
                     }
-                    Revision::Push { .. } => continue,
-                };
+                    selected_row(
+                        h_flex().id(id).h_7().mx_1().px_2().gap_2().text_sm(),
+                        selected,
+                    )
+                    .child(
+                        Icon::new(gpui_kit::assets::IconName::Zap)
+                            .xsmall()
+                            .text_color(cx.theme().warning),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
+                            .child(push.actor.clone()),
+                    )
+                    .child(
+                        div()
+                            .flex_none()
+                            .text_xs()
+                            .font_family(mono.clone())
+                            .text_color(muted)
+                            .child(format!(
+                                "{} → {}",
+                                short_sha(&push.before),
+                                short_sha(&push.after)
+                            )),
+                    )
+                    .child(
+                        div()
+                            .flex_none()
+                            .text_xs()
+                            .text_color(muted)
+                            .child(relative(push.at)),
+                    )
+                }
+                Revision::Push { .. } => continue,
+            };
             let revision = revision.clone();
             rows.push(
                 row.on_click(cx.listener(move |this, _, window, cx| {
@@ -777,10 +822,7 @@ impl Review {
                         div()
                             .font_medium()
                             .text_color(cx.theme().foreground)
-                            .child(format!(
-                                "{commit_count} commit{}",
-                                if commit_count == 1 { "" } else { "s" }
-                            )),
+                            .child(count(commit_count, "commit")),
                     )
                     .child(div().flex_1())
                     .child(
@@ -806,5 +848,42 @@ impl Review {
                     .children(rows),
             )
             .into_any_element()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn key(from: &str, to: &str) -> (String, String) {
+        (from.to_string(), to.to_string())
+    }
+
+    #[test]
+    fn a_revision_is_loaded_once_at_a_time() {
+        let mut cache = RevisionCache::default();
+        assert!(cache.start(&key("a", "b")));
+        assert!(!cache.start(&key("a", "b")));
+        assert!(cache.start(&key("b", "c")));
+        assert!(cache.get(&key("a", "b")).is_none());
+    }
+
+    #[test]
+    fn a_failed_load_can_be_tried_again() {
+        let mut cache = RevisionCache::default();
+        assert!(cache.start(&key("a", "b")));
+        cache.finish(&key("a", "b"));
+        assert!(cache.start(&key("a", "b")));
+    }
+
+    #[test]
+    fn a_ready_revision_is_not_loaded_again() {
+        let mut cache = RevisionCache::default();
+        assert!(cache.start(&key("a", "b")));
+        cache.insert(key("a", "b"), Arc::new(RevisionDiff::default()));
+        cache.finish(&key("a", "b"));
+        assert!(cache.get(&key("a", "b")).is_some());
+        assert!(!cache.start(&key("a", "b")));
+        assert!(cache.get(&key("b", "a")).is_none());
     }
 }

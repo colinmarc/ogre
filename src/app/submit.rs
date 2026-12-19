@@ -14,8 +14,8 @@ use gpui_kit::{
 };
 
 use super::comments::kbd;
-use super::format::split_path;
 use super::review::{Review, ReviewEvent};
+use crate::format::split_path;
 use crate::model::{DraftComment, ReviewVerdict};
 use crate::store::DraftReview;
 
@@ -205,7 +205,7 @@ impl Render for SubmitDialog {
                                                 }),
                                         )
                                         .child(div().flex_1().min_w_0().truncate().child(
-                                            super::format::first_line(&draft.body).to_string(),
+                                            crate::format::first_line(&draft.body).to_string(),
                                         ))
                                 })),
                         )
@@ -375,18 +375,14 @@ impl Review {
         let reference = self.reference.clone();
         let drafts = self.drafts.clone();
         let head_sha = loaded.pull.head_sha.clone();
-        cx.spawn(async move |this, cx| {
-            let result = {
-                let reference = reference.clone();
-                let drafts = drafts.clone();
-                cx.background_spawn(async move {
-                    client.submit_review(&reference, &head_sha, verdict, &body, &drafts)?;
-                    store.clear_drafts(&reference)?;
-                    anyhow::Ok(())
-                })
-                .await
-            };
-            let _ = this.update(cx, |this, cx| {
+        self.in_background(
+            cx,
+            move || {
+                client.submit_review(&reference, &head_sha, verdict, &body, &drafts)?;
+                store.clear_drafts(&reference)?;
+                anyhow::Ok(())
+            },
+            move |this, result, cx| {
                 this.submitting = false;
                 match result {
                     Ok(()) => {
@@ -414,9 +410,8 @@ impl Review {
                         }
                     }
                 }
-                cx.notify();
-            });
-        })
+            },
+        )
         .detach();
     }
 }

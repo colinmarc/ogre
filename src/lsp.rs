@@ -595,4 +595,89 @@ mod tests {
         };
         assert_eq!(target.display_path(), "serde-1.0.0/src/lib.rs");
     }
+
+    #[test]
+    fn toolchain_and_workspace_paths_are_displayed_relative() {
+        let mut target = Target {
+            absolute: PathBuf::from(
+                "/Users/me/.rustup/toolchains/stable-aarch64-apple-darwin/lib/rustlib/src/rust/library/core/src/option.rs",
+            ),
+            relative: PathBuf::from("src/lib.rs"),
+            external: true,
+            line: 1,
+            end_line: 1,
+        };
+        assert_eq!(target.display_path(), "library/core/src/option.rs");
+        target.absolute = PathBuf::from("/somewhere/else/lib.rs");
+        assert_eq!(target.display_path(), "/somewhere/else/lib.rs");
+        target.external = false;
+        assert_eq!(target.display_path(), "src/lib.rs");
+    }
+
+    #[test]
+    fn uris_outside_the_file_scheme_have_no_path() {
+        let uri: Uri = "https://example.com/a.rs".parse().unwrap();
+        assert_eq!(uri_to_path(&uri), None);
+    }
+
+    #[test]
+    fn language_ids_follow_the_extension() {
+        assert_eq!(language_id(Path::new("src/lib.rs")), "rust");
+        assert_eq!(language_id(Path::new("Cargo.toml")), "toml");
+        assert_eq!(language_id(Path::new("README.md")), "markdown");
+        assert_eq!(language_id(Path::new("Makefile")), "plaintext");
+    }
+
+    #[test]
+    fn messages_are_framed_by_content_length() -> Result<()> {
+        let first = r#"{"id":1}"#;
+        let second = r#"{"method":"naïve"}"#;
+        let stream = format!(
+            "Content-Length: {}\r\nContent-Type: application/json\r\n\r\n{first}Content-Length: {}\r\n\r\n{second}",
+            first.len(),
+            second.len()
+        );
+        let mut reader = BufReader::new(stream.as_bytes());
+        assert_eq!(
+            read_message(&mut reader)?,
+            Some(serde_json::json!({ "id": 1 }))
+        );
+        assert_eq!(
+            read_message(&mut reader)?,
+            Some(serde_json::json!({ "method": "naïve" }))
+        );
+        assert_eq!(read_message(&mut reader)?, None);
+
+        let mut headerless = BufReader::new("\r\n{}".as_bytes());
+        assert!(read_message(&mut headerless).is_err());
+        let mut short = BufReader::new("Content-Length: 10\r\n\r\n{}".as_bytes());
+        assert!(read_message(&mut short).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn hover_contents_become_markdown() {
+        let code = MarkedString::LanguageString(lsp_types::LanguageString {
+            language: "rust".into(),
+            value: "fn f()".into(),
+        });
+        assert_eq!(
+            hover_markdown(HoverContents::Scalar(code.clone())),
+            "```rust\nfn f()\n```"
+        );
+        assert_eq!(
+            hover_markdown(HoverContents::Array(vec![
+                code,
+                MarkedString::String("Docs.".into())
+            ])),
+            "```rust\nfn f()\n```\n\n---\n\nDocs."
+        );
+        assert_eq!(
+            hover_markdown(HoverContents::Markup(MarkupContent {
+                kind: lsp_types::MarkupKind::Markdown,
+                value: "**bold**".into(),
+            })),
+            "**bold**"
+        );
+    }
 }

@@ -11,9 +11,10 @@ use gpui_kit::{
     prelude::FluentBuilder as _, uniform_list,
 };
 
-use super::format::split_path;
 use super::review::Review;
+use crate::format::{count, split_path};
 use crate::model::{ChangedFile, FileStatus};
+use crate::session::{FileViewState, ViewedFiles};
 
 #[derive(Clone)]
 enum Row {
@@ -22,7 +23,7 @@ enum Row {
 }
 
 struct FileMarks {
-    viewed: HashMap<String, String>,
+    viewed: ViewedFiles,
     comments: HashMap<String, (usize, usize)>,
     drafts: HashSet<String>,
     since: HashSet<String>,
@@ -83,10 +84,7 @@ impl Review {
         let (additions, deletions) = files
             .iter()
             .fold((0, 0), |(a, d), f| (a + f.additions, d + f.deletions));
-        let viewed_count = files
-            .iter()
-            .filter(|f| marks.viewed.get(&f.path) == Some(&f.blob_sha))
-            .count();
+        let viewed_count = marks.viewed.count(&files);
         let muted = cx.theme().muted_foreground;
         v_flex()
             .size_full()
@@ -103,15 +101,11 @@ impl Review {
                         div()
                             .font_medium()
                             .text_color(cx.theme().foreground)
-                            .child(format!(
-                                "{} file{}",
-                                files.len(),
-                                if files.len() == 1 { "" } else { "s" }
-                            )),
+                            .child(count(files.len(), "file")),
                     )
                     .child(counts(additions, deletions, cx))
                     .child(div().flex_1())
-                    .when(self.revision.is_none(), |this| {
+                    .when(self.shown.is_none(), |this| {
                         this.child(format!("{viewed_count} of {} viewed", files.len()))
                     }),
             )
@@ -176,8 +170,9 @@ fn render_file_row(
 ) -> AnyElement {
     let path = SharedString::from(file.path.clone());
     let (_, name) = split_path(&file.path);
-    let is_viewed = marks.viewed.get(&file.path) == Some(&file.blob_sha);
-    let stale = !is_viewed && marks.viewed.contains_key(&file.path);
+    let view_state = marks.viewed.state(file);
+    let is_viewed = view_state == FileViewState::Viewed;
+    let stale = view_state == FileViewState::ChangedSinceViewed;
     let (total, unresolved) = marks.comments.get(&file.path).copied().unwrap_or((0, 0));
     let has_draft = marks.drafts.contains(&file.path);
     let changed_since = marks.since.contains(&file.path);
@@ -320,5 +315,45 @@ pub fn status_color(status: FileStatus, cx: &App) -> Hsla {
         FileStatus::Renamed | FileStatus::Copied => cx.theme().info,
         FileStatus::Modified | FileStatus::Changed => cx.theme().warning,
         FileStatus::Unchanged => cx.theme().muted_foreground,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::testing::file;
+
+    #[test]
+    fn files_are_grouped_under_directory_rows() {
+        let files = [
+            "Cargo.toml",
+            "src/a.rs",
+            "src/b.rs",
+            "src/app/c.rs",
+            "src/d.rs",
+        ]
+        .map(|path| file(path, FileStatus::Modified));
+        let rows: Vec<String> = rows_for(&files)
+            .into_iter()
+            .map(|row| match row {
+                Row::Directory(name) => format!("[{name}]"),
+                Row::File(file) => file.path,
+            })
+            .collect();
+        assert_eq!(
+            rows,
+            [
+                "[/]",
+                "Cargo.toml",
+                "[src]",
+                "src/a.rs",
+                "src/b.rs",
+                "[src/app]",
+                "src/app/c.rs",
+                "[src]",
+                "src/d.rs",
+            ]
+        );
+        assert!(rows_for(&[]).is_empty());
     }
 }

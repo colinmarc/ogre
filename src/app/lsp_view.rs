@@ -6,8 +6,8 @@ use std::time::Duration;
 use gpui_kit::component::{
     ActiveTheme as _,
     diff::{
-        DiffDecoration, DiffFile, DiffLinePosition, DiffLineRange, DiffMode, DiffSide,
-        DiffSpanHighlight, DiffState, DiffTextPosition,
+        DiffFile, DiffLinePosition, DiffLineRange, DiffMode, DiffSide, DiffSpanHighlight,
+        DiffState, DiffTextPosition,
     },
     text::TextView,
     v_flex,
@@ -18,11 +18,11 @@ use gpui_kit::{
     StatefulInteractiveElement as _, Styled as _, Task, Window, anchored, deferred, point, px,
 };
 
-use super::review::{Peek, Review, ReviewEvent};
+use super::peek::Peek;
+use super::review::{Review, ReviewEvent};
 use crate::cache;
 use crate::lsp::{LanguageServer, ServerStatus, Target, find_rust_analyzer, is_rust_workspace};
 use crate::session::Loaded;
-use crate::store::cache_dir;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Workspace {
@@ -76,7 +76,6 @@ pub struct LspView {
     hovered_word: Option<(DiffLinePosition, Range<usize>)>,
     last_text: Option<DiffTextPosition>,
     announced_ready: bool,
-    highlight: Option<DiffLineRange>,
     busy: bool,
     _poll: Task<()>,
 }
@@ -94,7 +93,6 @@ impl Default for LspView {
             hovered_word: None,
             last_text: None,
             announced_ready: false,
-            highlight: None,
             busy: false,
             _poll: Task::ready(()),
         }
@@ -133,7 +131,7 @@ impl LspView {
             (_, ServerState::Running(server)) => match server.status() {
                 ServerStatus::Starting => "LSP: starting…".into(),
                 ServerStatus::Indexing(message) => {
-                    format!("LSP: {}", super::format::truncate(&message, 40))
+                    format!("LSP: {}", crate::format::truncate(&message, 40))
                 }
                 ServerStatus::Ready => {
                     "rust-analyzer ready · hover for docs · ⌘-click to jump".into()
@@ -154,7 +152,6 @@ impl LspView {
         self.base = Some(Side::new(loaded.merge_base.clone()));
         self.hover = None;
         self.link = None;
-        self.highlight = None;
         let has_rust = loaded.files.iter().any(|f| f.path.ends_with(".rs"));
         if auto_start && has_rust && self.binary.is_some() {
             let entity = cx.weak_entity();
@@ -172,18 +169,7 @@ impl LspView {
             cx.notify();
             return true;
         }
-        if self.highlight.take().is_some() {
-            cx.notify();
-            return true;
-        }
         false
-    }
-
-    pub fn decorations(&self) -> Vec<DiffDecoration> {
-        self.highlight
-            .clone()
-            .map(|range| vec![DiffDecoration::new(range)])
-            .unwrap_or_default()
     }
 
     pub fn span_highlights(&self) -> Vec<DiffSpanHighlight> {
@@ -263,8 +249,7 @@ impl LspView {
 }
 
 fn target_dir(slug: &str) -> PathBuf {
-    let (owner, repo) = slug.split_once('/').unwrap_or((slug, ""));
-    cache_dir().join("target").join(owner).join(repo)
+    cache::repo_dir("target", slug)
 }
 
 fn workspace_for(side: DiffSide) -> Workspace {
@@ -274,6 +259,7 @@ fn workspace_for(side: DiffSide) -> Workspace {
     }
 }
 
+#[derive(Clone)]
 struct Query {
     workspace: Workspace,
     path: PathBuf,
@@ -329,18 +315,17 @@ impl Review {
         };
         side.server = ServerState::Starting;
         cx.notify();
-        cx.spawn(async move |this, cx| {
-            let result = cx
-                .background_spawn(async move {
-                    let root = cache::ensure_checkout(&client, &slug, &sha)?;
-                    if !is_rust_workspace(&root) {
-                        anyhow::bail!("no Cargo.toml at the repository root");
-                    }
-                    let server = LanguageServer::start(&binary, &root, &target_dir(&slug))?;
-                    anyhow::Ok((root, server))
-                })
-                .await;
-            let _ = this.update(cx, |this, cx| {
+        self.in_background(
+            cx,
+            move || {
+                let root = cache::ensure_checkout(&client, &slug, &sha)?;
+                if !is_rust_workspace(&root) {
+                    anyhow::bail!("no Cargo.toml at the repository root");
+                }
+                let server = LanguageServer::start(&binary, &root, &target_dir(&slug))?;
+                anyhow::Ok((root, server))
+            },
+            move |this, result, cx| {
                 let Some(side) = this.lsp.side_mut(workspace) else {
                     return;
                 };
@@ -358,9 +343,8 @@ impl Review {
                         )));
                     }
                 }
-                cx.notify();
-            });
-        })
+            },
+        )
         .detach();
         None
     }
@@ -401,9 +385,23 @@ impl Review {
         });
     }
 
-    fn query_for(&self, position: &DiffTextPosition, peek_workspace: Option<Workspace>) -> Query {
+    /// The query for the symbol at `position` and the server to send it to,
+    /// starting that server if need be. `None` while it is not running yet.
+    fn server_query(
+        &mut self,
+        position: &DiffTextPosition,
+        cx: &mut Context<Self>,
+    ) -> Option<(Arc<LanguageServer>, Query)> {
+        let query = self.query_for(position, cx);
+        let server = self.ensure_server(query.workspace, cx)?;
+        Some((server, query))
+    }
+
+    fn query_for(&self, position: &DiffTextPosition, cx: &Context<Self>) -> Query {
         let line = position.position();
-        let workspace = peek_workspace.unwrap_or_else(|| workspace_for(line.side()));
+        let workspace = self
+            .peek_workspace_for(position, cx)
+            .unwrap_or_else(|| workspace_for(line.side()));
         let path = match workspace {
             Workspace::Base => self
                 .files()
@@ -511,45 +509,35 @@ impl Review {
         generation: usize,
         cx: &mut Context<Self>,
     ) {
-        let query = self.query_for(&position, self.peek_workspace_for(&position, cx));
-        let Some(server) = self.ensure_server(query.workspace, cx) else {
+        let Some((server, query)) = self.server_query(&position, cx) else {
             cx.emit(ReviewEvent::Status(
                 "Language server is still starting…".into(),
             ));
             return;
         };
-        cx.spawn(async move |this, cx| {
-            let result = {
-                let (path, line, column, text) = (
-                    query.path.clone(),
-                    query.line,
-                    query.column,
-                    query.text.clone(),
-                );
-                cx.background_spawn(async move { server.hover(&path, line, column, &text) })
-                    .await
-            };
-            let _ = this.update(cx, |this, cx| {
+        let request = query.clone();
+        self.in_background(
+            cx,
+            move || server.hover(&request.path, request.line, request.column, &request.text),
+            move |this, result, cx| {
                 if this.lsp.hover_generation != generation {
                     return;
                 }
                 match result {
                     Ok(Some(markdown)) => {
-                        let word = identifier_span(&query.text, query.column)
-                            .map(|span| (query.origin.clone(), span))
-                            .unwrap_or((query.origin.clone(), query.column..query.column));
+                        let span = identifier_span(&query.text, query.column)
+                            .unwrap_or(query.column..query.column);
                         this.lsp.hover = Some(HoverPopover {
                             markdown: markdown.into(),
                             position: mouse,
-                            word,
+                            word: (query.origin, span),
                         });
                     }
                     Ok(None) => {}
                     Err(error) => cx.emit(ReviewEvent::Status(format!("Hover failed: {error}"))),
                 }
-                cx.notify();
-            });
-        })
+            },
+        )
         .detach();
     }
 
@@ -576,38 +564,33 @@ impl Review {
         }
     }
 
-    pub fn find_references(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub fn find_references(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
         let Some(position) = self.lsp.last_text.clone() else {
             cx.emit(ReviewEvent::Notify("Point at a symbol first".into()));
             return;
         };
-        let query = self.query_for(&position, self.peek_workspace_for(&position, cx));
-        let Some(server) = self.ensure_server(query.workspace, cx) else {
+        let Some((server, query)) = self.server_query(&position, cx) else {
             cx.emit(ReviewEvent::Notify(
                 "Language server is still starting".into(),
             ));
             return;
         };
-        let _ = window;
         self.lsp.busy = true;
         cx.notify();
-        let workspace = query.workspace;
-        cx.spawn(async move |this, cx| {
-            let result = {
-                let (path, line, column, text) = (
-                    query.path.clone(),
-                    query.line,
-                    query.column,
-                    query.text.clone(),
-                );
-                cx.background_spawn(async move {
-                    let targets = server.references(&path, line, column, &text)?;
-                    let files = references_files(&targets)?;
-                    anyhow::Ok((targets.len(), files))
-                })
-                .await
-            };
-            let _ = this.update(cx, |this, cx| {
+        let request = query.clone();
+        self.in_background(
+            cx,
+            move || {
+                let targets = server.references(
+                    &request.path,
+                    request.line,
+                    request.column,
+                    &request.text,
+                )?;
+                let files = references_files(&targets)?;
+                anyhow::Ok((targets.len(), files))
+            },
+            move |this, result, cx| {
                 this.lsp.busy = false;
                 match result {
                     Ok((count, files)) if count > 0 => {
@@ -620,7 +603,8 @@ impl Review {
                             Peek {
                                 title: format!("{count} references to {word}").into(),
                                 diff,
-                                workspace,
+                                workspace: query.workspace,
+                                highlight: None,
                             },
                             cx,
                         );
@@ -630,9 +614,8 @@ impl Review {
                         cx.emit(ReviewEvent::Notify(format!("References failed: {error}")))
                     }
                 }
-                cx.notify();
-            });
-        })
+            },
+        )
         .detach();
     }
 
@@ -641,7 +624,7 @@ impl Review {
         position: &DiffTextPosition,
         cx: &Context<Self>,
     ) -> Option<Workspace> {
-        let peek = self.peek.as_ref()?;
+        let peek = self.peeks.current()?;
         let in_peek = peek
             .diff
             .read(cx)
@@ -657,8 +640,7 @@ impl Review {
         _window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let query = self.query_for(&position, self.peek_workspace_for(&position, cx));
-        let Some(server) = self.ensure_server(query.workspace, cx) else {
+        let Some((server, query)) = self.server_query(&position, cx) else {
             cx.emit(ReviewEvent::Notify(
                 "Language server is still starting".into(),
             ));
@@ -667,18 +649,10 @@ impl Review {
         self.lsp.busy = true;
         cx.notify();
         let workspace = query.workspace;
-        cx.spawn(async move |this, cx| {
-            let result = {
-                let (path, line, column, text) = (
-                    query.path.clone(),
-                    query.line,
-                    query.column,
-                    query.text.clone(),
-                );
-                cx.background_spawn(async move { server.definition(&path, line, column, &text) })
-                    .await
-            };
-            let _ = this.update(cx, |this, cx| {
+        self.in_background(
+            cx,
+            move || server.definition(&query.path, query.line, query.column, &query.text),
+            move |this, result, cx| {
                 this.lsp.busy = false;
                 match result {
                     Ok(targets) if !targets.is_empty() => this.open_targets(workspace, targets, cx),
@@ -687,9 +661,8 @@ impl Review {
                         "Go to definition failed: {error}"
                     ))),
                 }
-                cx.notify();
-            });
-        })
+            },
+        )
         .detach();
     }
 
@@ -706,6 +679,7 @@ impl Review {
                             title: format!("{} definitions", targets.len()).into(),
                             diff,
                             workspace,
+                            highlight: None,
                         },
                         cx,
                     );
@@ -735,16 +709,20 @@ impl Review {
                 cx,
             );
         });
-        self.lsp.highlight = None;
         self.show_peek(
             Peek {
                 title: format!("{path}:{line}").into(),
                 diff,
                 workspace,
+                highlight: Some(DiffLineRange::new(
+                    path.clone(),
+                    DiffSide::Modified,
+                    line,
+                    end_line,
+                )),
             },
             cx,
         );
-        self.peek_highlight = Some(DiffLineRange::new(path, DiffSide::Modified, line, end_line));
     }
 }
 
@@ -802,4 +780,68 @@ fn references_files(targets: &[Target]) -> anyhow::Result<Vec<DiffFile>> {
         ));
     }
     Ok(files)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn identifiers_are_found_around_the_cursor() {
+        let text = "let foo_bar = baz(1);";
+        assert_eq!(identifier_span(text, 4), Some(4..11));
+        assert_eq!(identifier_span(text, 10), Some(4..11));
+        assert_eq!(identifier_span(text, 0), Some(0..3));
+        assert_eq!(identifier_span(text, 14), Some(14..17));
+        assert_eq!(identifier_span(text, 3), None);
+        assert_eq!(identifier_span(text, 12), None);
+        assert_eq!(identifier_span(text, text.len()), None);
+        assert_eq!(identifier_span("", 0), None);
+        assert_eq!(identifier_span("naïve()", 2), Some(0..6));
+    }
+
+    #[test]
+    fn each_diff_side_maps_to_a_checkout() {
+        assert_eq!(workspace_for(DiffSide::Original), Workspace::Base);
+        assert_eq!(workspace_for(DiffSide::Modified), Workspace::Head);
+    }
+
+    #[test]
+    fn references_are_grouped_by_file_with_merged_context() -> anyhow::Result<()> {
+        let dir = std::env::temp_dir().join(format!("ogre-lsp-view-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir)?;
+        let numbered = |prefix: &str| {
+            (1..=30)
+                .map(|n| format!("{prefix}{n}\n"))
+                .collect::<String>()
+        };
+        std::fs::write(dir.join("a.rs"), numbered("a"))?;
+        std::fs::write(dir.join("b.rs"), numbered("b"))?;
+        let target = |name: &str, line: usize| Target {
+            absolute: dir.join(name),
+            relative: PathBuf::from(name),
+            external: false,
+            line,
+            end_line: line,
+        };
+        let files = references_files(&[
+            target("a.rs", 20),
+            target("b.rs", 2),
+            target("a.rs", 5),
+            target("a.rs", 8),
+            target("missing.rs", 1),
+        ])?;
+        std::fs::remove_dir_all(&dir)?;
+
+        let paths: Vec<&str> = files.iter().map(|f| f.path().as_ref()).collect();
+        assert_eq!(paths, ["a.rs", "b.rs"]);
+        let (a_text, a_excerpt) = super::super::syntax::file_text(&files[0]);
+        assert!(a_excerpt);
+        let expected: String = (2..=11).chain(17..=23).map(|n| format!("a{n}\n")).collect();
+        assert_eq!(a_text, expected);
+        let (b_text, _) = super::super::syntax::file_text(&files[1]);
+        let expected: String = (1..=5).map(|n| format!("b{n}\n")).collect();
+        assert_eq!(b_text, expected);
+        Ok(())
+    }
 }

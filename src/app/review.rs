@@ -22,10 +22,12 @@ use gpui_kit::{
 
 use super::comments::{AnnotationModel, CommentEditor, EditorTarget};
 use super::lsp_view::LspView;
-use super::*;
+use super::peek::{Peek, PeekStack};
+use super::revisions::{RevisionCache, ShownRevision};
+use crate::format::{count, plural};
 use crate::github::Client;
 use crate::model::{ChangedFile, DraftComment, PullRef, Side, Thread};
-use crate::session::{self, FileSources, Loaded, Revision, RevisionDiff};
+use crate::session::{self, FileSources, Loaded, Revision, RevisionDiff, ViewedFiles, Visiting};
 use crate::store::Store;
 
 pub enum ReviewEvent {
@@ -35,12 +37,6 @@ pub enum ReviewEvent {
     Title(String),
     Changed,
     CloseDialog,
-}
-
-pub struct Peek {
-    pub title: SharedString,
-    pub diff: Entity<DiffState>,
-    pub workspace: super::lsp_view::Workspace,
 }
 
 pub struct Review {
@@ -55,20 +51,17 @@ pub struct Review {
     pub(super) sources: Arc<Vec<FileSources>>,
     pub(super) since: Option<Arc<RevisionDiff>>,
     pub(super) since_loading: bool,
-    pub(super) revision: Option<Revision>,
-    pub(super) revision_files: Arc<Vec<ChangedFile>>,
-    pub(super) revision_diff: Option<Arc<RevisionDiff>>,
+    /// The revision shown in place of the full diff, if any.
+    pub(super) shown: Option<ShownRevision>,
     pub(super) show_rebased: bool,
-    pub(super) revision_loading: bool,
-    pub(super) revision_cache: HashMap<(String, String), Arc<RevisionDiff>>,
-    pub(super) revision_inflight: HashSet<(String, String)>,
+    pub(super) revision_cache: RevisionCache,
     pub(super) commits_focus: FocusHandle,
     pub(super) search: Option<super::search::Search>,
     pub(super) expanded_activity: HashSet<u64>,
     pub(super) conversation_jump: Option<usize>,
     pub(super) threads: Arc<Vec<Thread>>,
     pub(super) drafts: Arc<Vec<DraftComment>>,
-    pub(super) viewed: HashMap<String, String>,
+    pub(super) viewed: ViewedFiles,
     pub(super) editor: Option<CommentEditor>,
     pub(super) busy_threads: Arc<std::collections::HashSet<String>>,
     pub(super) selected_file: Option<SharedString>,
@@ -82,9 +75,8 @@ pub struct Review {
     pub(super) body_visible: bool,
     pub(super) thread_cursor: Option<usize>,
     pub(super) lsp: LspView,
-    pub(super) peek: Option<Peek>,
-    pub(super) peek_history: Vec<Peek>,
-    pub(super) peek_highlight: Option<DiffLineRange>,
+    /// Definitions and references opened beneath the diff.
+    pub(super) peeks: PeekStack<Peek>,
     pub(super) generation: usize,
     pub(super) submitting: bool,
     pub(super) submit_dialog: Option<Entity<super::submit::SubmitDialog>>,
@@ -169,20 +161,16 @@ impl Review {
             sources: Arc::default(),
             since: None,
             since_loading: false,
-            revision: None,
-            revision_files: Arc::default(),
-            revision_diff: None,
+            shown: None,
             show_rebased: false,
-            revision_loading: false,
-            revision_cache: HashMap::new(),
-            revision_inflight: HashSet::new(),
+            revision_cache: RevisionCache::default(),
             commits_focus,
             search: None,
             expanded_activity: HashSet::new(),
             conversation_jump: None,
             threads: Arc::default(),
             drafts: Arc::default(),
-            viewed: HashMap::new(),
+            viewed: ViewedFiles::default(),
             editor: None,
             busy_threads: Arc::default(),
             selected_file: None,
@@ -196,9 +184,7 @@ impl Review {
             body_visible: false,
             thread_cursor: None,
             lsp: LspView::default(),
-            peek: None,
-            peek_history: Vec::new(),
-            peek_highlight: None,
+            peeks: PeekStack::default(),
             generation: 0,
             submitting: false,
             submit_dialog: None,
@@ -225,6 +211,12 @@ impl Review {
             .unwrap_or_else(|| "Loading…".into())
     }
 
+    /// What the window is called while this review is shown, once loaded.
+    pub fn window_title(&self) -> Option<String> {
+        let pull = &self.loaded.as_ref()?.pull;
+        Some(format!("{} #{}", pull.title, pull.reference.number))
+    }
+
     pub fn url(&self) -> String {
         self.loaded
             .as_ref()
@@ -238,10 +230,10 @@ impl Review {
     }
 
     pub fn files(&self) -> &[ChangedFile] {
-        if self.revision.is_some() {
-            return &self.revision_files;
+        match &self.shown {
+            Some(shown) => &shown.files,
+            None => self.pull_files(),
         }
-        self.pull_files()
     }
 
     pub fn pull_files(&self) -> &[ChangedFile] {
@@ -258,7 +250,7 @@ impl Review {
     }
 
     pub fn revision_shows_head(&self) -> bool {
-        match (&self.revision, self.head_sha()) {
+        match (self.revision(), self.head_sha()) {
             (None, _) => true,
             (Some(revision), Some(head)) => revision.range(head).is_some_and(|(_, to)| to == head),
             (Some(_), None) => false,
@@ -276,11 +268,7 @@ impl Review {
         let mut parts = Vec::new();
         if let Some(loaded) = &self.loaded {
             let total = loaded.files.len();
-            let viewed = loaded
-                .files
-                .iter()
-                .filter(|file| self.viewed.get(&file.path) == Some(&file.blob_sha))
-                .count();
+            let viewed = self.viewed.count(&loaded.files);
             let files = self.files();
             if let Some(path) = &self.selected_file
                 && let Some(ix) = files.iter().position(|f| f.path == path.as_ref())
@@ -289,11 +277,7 @@ impl Review {
             }
             parts.push(format!("{viewed}/{total} viewed"));
             if !self.drafts.is_empty() {
-                parts.push(format!(
-                    "{} pending comment{}",
-                    self.drafts.len(),
-                    if self.drafts.len() == 1 { "" } else { "s" }
-                ));
+                parts.push(count(self.drafts.len(), "pending comment"));
             }
         }
         if let Some(status) = self.lsp.status_text() {
@@ -302,24 +286,60 @@ impl Review {
         parts
     }
 
-    pub fn refresh(&mut self, cx: &mut Context<Self>) {
-        self.generation += 1;
+    /// Runs `work` off the main thread and hands its result to `done`, unless
+    /// the pull request was reloaded in the meantime: results computed from
+    /// an earlier load are dropped.
+    pub(super) fn load_in_background<T: Send + 'static>(
+        &mut self,
+        cx: &mut Context<Self>,
+        work: impl FnOnce() -> T + Send + 'static,
+        done: impl FnOnce(&mut Self, T, &mut Context<Self>) + 'static,
+    ) -> Task<()> {
         let generation = self.generation;
+        self.in_background(cx, work, move |this, result, cx| {
+            if this.generation == generation {
+                done(this, result, cx);
+            }
+        })
+    }
+
+    /// Runs `work` off the main thread and hands its result to `done`,
+    /// whatever has happened to the review since.
+    pub(super) fn in_background<T: Send + 'static>(
+        &mut self,
+        cx: &mut Context<Self>,
+        work: impl FnOnce() -> T + Send + 'static,
+        done: impl FnOnce(&mut Self, T, &mut Context<Self>) + 'static,
+    ) -> Task<()> {
+        cx.spawn(async move |this, cx| {
+            let result = cx.background_spawn(async move { work() }).await;
+            let _ = this.update(cx, |this, cx| {
+                done(this, result, cx);
+                cx.notify();
+            });
+        })
+    }
+
+    pub fn refresh(&mut self, cx: &mut Context<Self>) {
+        let visiting = match &self.loaded {
+            Some(loaded) => Visiting::Continue(loaded.visit.clone()),
+            None => Visiting::Start,
+        };
+        self.reload(visiting, cx);
+    }
+
+    fn reload(&mut self, visiting: Visiting, cx: &mut Context<Self>) {
+        self.generation += 1;
         self.loading = true;
         self.error = None;
         let client = self.client.clone();
         let store = self.store.clone();
         let reference = self.reference.clone();
-        let visit = self.loaded.as_ref().map(|loaded| loaded.visit.clone());
         cx.emit(ReviewEvent::Status(format!("Loading {reference}…")));
-        self._load_task = cx.spawn(async move |this, cx| {
-            let result = cx
-                .background_spawn(async move { session::load(&client, &store, &reference, visit) })
-                .await;
-            let _ = this.update(cx, |this, cx| {
-                if this.generation != generation {
-                    return;
-                }
+        self._load_task = self.load_in_background(
+            cx,
+            move || session::load(&client, &store, &reference, visiting),
+            |this, result, cx| {
                 this.loading = false;
                 match result {
                     Ok(loaded) => this.install(loaded, cx),
@@ -331,9 +351,8 @@ impl Review {
                         )));
                     }
                 }
-                cx.notify();
-            });
-        });
+            },
+        );
         cx.notify();
     }
 
@@ -348,21 +367,13 @@ impl Review {
         let first_load = self.loaded.is_none();
         self.threads = Arc::new(loaded.pull.threads.clone());
         self.drafts = Arc::new(loaded.drafts.clone());
-        self.viewed = loaded
-            .viewed
-            .iter()
-            .map(|v| (v.path.clone(), v.blob_sha.clone()))
-            .collect();
-        cx.emit(ReviewEvent::Title(format!(
-            "{} #{}",
-            loaded.pull.title, loaded.pull.reference.number
-        )));
+        self.viewed = ViewedFiles::new(&loaded.viewed);
         let whats_new = loaded.whats_new();
         let status = if whats_new.is_empty() {
             match whats_new.since {
                 Some(since) => format!(
                     "Nothing new since your last visit {} ago",
-                    super::format::relative(since)
+                    crate::format::relative(since)
                 ),
                 None => "First visit".to_string(),
             }
@@ -372,14 +383,15 @@ impl Review {
         cx.emit(ReviewEvent::Status(status));
         let loaded = Arc::new(loaded);
         self.loaded = Some(loaded.clone());
+        if let Some(title) = self.window_title() {
+            cx.emit(ReviewEvent::Title(title));
+        }
         if first_load || head_changed {
             self.full_context = false;
             self.sources = Arc::default();
             self.since = None;
-            self.revision = None;
-            self.revision_files = Arc::default();
-            self.revision_diff = None;
-            self.revision_loading = false;
+            self.since_loading = false;
+            self.shown = None;
             let patch = crate::diffgen::patch_from_github(&loaded.files);
             self.install_patch(&patch, cx);
             self.fetch_sources(cx);
@@ -412,7 +424,7 @@ impl Review {
                 let collapsed: Vec<String> = self
                     .files()
                     .iter()
-                    .filter(|file| self.viewed.get(&file.path) == Some(&file.blob_sha))
+                    .filter(|file| self.viewed.contains(file))
                     .map(|file| file.path.clone())
                     .collect();
                 let shown = self.with_language_overrides(&files);
@@ -444,49 +456,37 @@ impl Review {
         let Some(loaded) = self.loaded.clone() else {
             return;
         };
-        let generation = self.generation;
         let client = self.client.clone();
-        self._sources_task = cx.spawn(async move |this, cx| {
-            let fetched = {
-                let loaded = loaded.clone();
-                cx.background_spawn(async move {
-                    let mut sources = Vec::new();
-                    session::fetch_sources(
-                        &client,
-                        &loaded.pull.reference.repo_slug(),
-                        &loaded.merge_base,
-                        &loaded.pull.head_sha,
-                        &loaded.files,
-                        |s| sources.push(s),
-                    )?;
-                    let patch = session::full_patch(&loaded.files, &sources);
-                    anyhow::Ok((sources, patch))
-                })
-                .await
-            };
-            let _ = this.update(cx, |this, cx| {
-                if this.generation != generation {
-                    return;
-                }
-                match fetched {
-                    Ok((sources, patch)) => {
-                        this.sources = Arc::new(sources);
-                        this.full_context = true;
-                        if this.revision.is_none() {
-                            this.install_patch(&patch, cx);
-                        }
-                        this.fetch_since_last_visit(cx);
+        self._sources_task = self.load_in_background(
+            cx,
+            move || {
+                let sources = session::fetch_sources(
+                    &client,
+                    &loaded.pull.reference.repo_slug(),
+                    &loaded.merge_base,
+                    &loaded.pull.head_sha,
+                    &loaded.files,
+                )?;
+                let patch = session::full_patch(&loaded.files, &sources);
+                anyhow::Ok((sources, patch))
+            },
+            |this, fetched, cx| match fetched {
+                Ok((sources, patch)) => {
+                    this.sources = Arc::new(sources);
+                    this.full_context = true;
+                    if this.shown.is_none() {
+                        this.install_patch(&patch, cx);
                     }
-                    Err(error) => {
-                        log::warn!("fetching full sources failed: {error:#}");
-                        cx.emit(ReviewEvent::Status(format!(
-                            "Showing GitHub's diff; full context unavailable ({error})"
-                        )));
-                    }
+                    this.fetch_since_last_visit(cx);
                 }
-                cx.notify();
-            });
-        });
+                Err(error) => {
+                    log::warn!("fetching full sources failed: {error:#}");
+                    cx.emit(ReviewEvent::Status(format!(
+                        "Showing GitHub's diff; full context unavailable ({error})"
+                    )));
+                }
+            },
+        );
     }
 
     fn fetch_since_last_visit(&mut self, cx: &mut Context<Self>) {
@@ -499,71 +499,69 @@ impl Review {
         if previous_head == loaded.pull.head_sha {
             return;
         }
-        let generation = self.generation;
         let client = self.client.clone();
+        let key = (previous_head.clone(), loaded.pull.head_sha.clone());
         self.since_loading = true;
-        cx.spawn(async move |this, cx| {
-            let result = cx
-                .background_spawn(async move {
-                    let slug = loaded.pull.reference.repo_slug();
-                    let revision = Revision::SinceLastVisit {
-                        from: previous_head.clone(),
-                    };
-                    let listing = session::revision_files(
-                        &client,
-                        &slug,
-                        &loaded,
-                        &revision,
-                        &previous_head,
-                        &loaded.pull.head_sha,
-                    )?;
-                    session::revision_diff(
-                        &client,
-                        &slug,
-                        &previous_head,
-                        &loaded.pull.head_sha,
-                        &listing.files,
-                        listing.upstream,
-                    )
-                })
-                .await;
-            let _ = this.update(cx, |this, cx| {
-                if this.generation != generation {
+        // Not `load_in_background`: a refresh that finds the same head does
+        // not start this again, so the result must survive it.
+        self.in_background(
+            cx,
+            move || {
+                let slug = loaded.pull.reference.repo_slug();
+                let head = &loaded.pull.head_sha;
+                let revision = Revision::SinceLastVisit {
+                    from: previous_head.clone(),
+                };
+                let listing = session::revision_files(
+                    &client,
+                    &slug,
+                    &loaded,
+                    &revision,
+                    &previous_head,
+                    head,
+                )?;
+                session::revision_diff(
+                    &client,
+                    &slug,
+                    &previous_head,
+                    head,
+                    &listing.files,
+                    listing.upstream,
+                )
+            },
+            |this, result, cx| {
+                let current = this.loaded.as_ref().is_some_and(|loaded| {
+                    loaded.visit.previous_head_sha.as_ref() == Some(&key.0)
+                        && loaded.pull.head_sha == key.1
+                });
+                if !current {
                     return;
                 }
                 this.since_loading = false;
-                match result {
-                    Ok(diff) => {
-                        if diff.files.is_empty() {
-                            cx.emit(ReviewEvent::Status(
-                                "Head moved since your last visit, but the changed files are identical".into(),
-                            ));
-                        } else {
-                            cx.emit(ReviewEvent::Status(format!(
-                                "{} file{} changed since your last visit — press shift-d to see only those changes",
-                                diff.files.len(),
-                                if diff.files.len() == 1 { "" } else { "s" }
-                            )));
-                        }
-                        let diff = Arc::new(diff);
-                        if let Some(loaded) = &this.loaded
-                            && let Some(previous) = loaded.visit.previous_head_sha.clone()
-                        {
-                            this.revision_cache
-                                .insert((previous, loaded.pull.head_sha.clone()), diff.clone());
-                        }
-                        this.since = Some(diff);
+                let diff = match result {
+                    Ok(diff) => Arc::new(diff),
+                    Err(error) => {
+                        log::warn!("computing changes since last visit failed: {error:#}");
+                        return;
                     }
-                    Err(error) => log::warn!("computing changes since last visit failed: {error:#}"),
-                }
-                cx.notify();
-            });
-        })
+                };
+                cx.emit(ReviewEvent::Status(if diff.files.is_empty() {
+                    "Head moved since your last visit, but the changed files are identical".into()
+                } else {
+                    format!(
+                        "{} changed since your last visit — press shift-d to see only those changes",
+                        count(diff.files.len(), "file")
+                    )
+                }));
+                this.revision_cache.insert(key, diff.clone());
+                this.since = Some(diff);
+            },
+        )
         .detach();
     }
 
     pub fn toggle_since_last_visit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if matches!(self.revision, Some(Revision::SinceLastVisit { .. })) {
+        if matches!(self.revision(), Some(Revision::SinceLastVisit { .. })) {
             self.exit_revision(window, cx);
             return;
         }
@@ -634,7 +632,7 @@ impl Review {
         if self.lsp.dismiss_hover(cx) {
             return true;
         }
-        if self.peek.is_some() {
+        if self.peeks.current().is_some() {
             self.close_peek(window, cx);
             return true;
         }
@@ -647,7 +645,7 @@ impl Review {
             self.close_search(window, cx);
             return true;
         }
-        if self.revision.is_some() {
+        if self.shown.is_some() {
             self.exit_revision(window, cx);
             return true;
         }
@@ -770,7 +768,7 @@ impl Review {
     }
 
     pub fn toggle_viewed(&mut self, cx: &mut Context<Self>) {
-        if self.revision.is_some() {
+        if self.shown.is_some() {
             cx.emit(ReviewEvent::Notify(
                 "Files are marked viewed from the full diff; press escape to return to it".into(),
             ));
@@ -787,7 +785,7 @@ impl Review {
         else {
             return;
         };
-        let viewed = self.viewed.get(&file.path) == Some(&file.blob_sha);
+        let viewed = self.viewed.contains(&file);
         self.set_viewed(&file, !viewed, cx);
         if !viewed {
             self.move_file(1, cx);
@@ -797,10 +795,8 @@ impl Review {
     pub(super) fn set_viewed(&mut self, file: &ChangedFile, viewed: bool, cx: &mut Context<Self>) {
         if viewed {
             self.markdown_previews.remove(file.path.as_str());
-            self.viewed.insert(file.path.clone(), file.blob_sha.clone());
-        } else {
-            self.viewed.remove(&file.path);
         }
+        self.viewed.set(file, viewed);
         if let Err(error) =
             self.store
                 .set_file_viewed(&self.reference, &file.path, &file.blob_sha, viewed)
@@ -828,7 +824,7 @@ impl Review {
             log::warn!("saving diff layout failed: {error:#}");
         }
         self.diff.update(cx, |state, cx| state.set_mode(mode, cx));
-        if let Some(peek) = &self.peek {
+        if let Some(peek) = self.peeks.current() {
             peek.diff.update(cx, |state, cx| state.set_mode(mode, cx));
         }
     }
@@ -914,11 +910,11 @@ impl Review {
             (0, _) => "The review summary you wrote will be deleted.".to_string(),
             (n, false) => format!(
                 "{n} pending comment{} will be deleted. Nothing has been sent to GitHub.",
-                if n == 1 { "" } else { "s" }
+                plural(n)
             ),
             (n, true) => format!(
                 "{n} pending comment{} and the review summary will be deleted. Nothing has been sent to GitHub.",
-                if n == 1 { "" } else { "s" }
+                plural(n)
             ),
         };
         let review = cx.entity().downgrade();
@@ -962,11 +958,18 @@ impl Review {
             .store
             .mark_all_seen(&self.reference, &loaded.pull.head_sha)
         {
-            Ok(()) => cx.emit(ReviewEvent::Notify("Marked everything as seen".into())),
+            Ok(visit) => {
+                cx.emit(ReviewEvent::Notify("Marked everything as seen".into()));
+                // Nothing is "since the last visit" any more.
+                self.since = None;
+                self.since_loading = false;
+                if matches!(self.revision(), Some(Revision::SinceLastVisit { .. })) {
+                    self.show_full_diff(cx);
+                }
+                self.reload(Visiting::Continue(visit), cx);
+            }
             Err(error) => cx.emit(ReviewEvent::Notify(format!("Couldn't save: {error}"))),
         }
-        self.loaded = None;
-        self.refresh(cx);
     }
 
     pub fn open_in_browser(&mut self, cx: &mut Context<Self>) {
@@ -993,7 +996,7 @@ impl Review {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.revision.is_some() {
+        if self.shown.is_some() {
             cx.emit(ReviewEvent::Notify(
                 "Comments are anchored to the full diff; press escape to return to it first".into(),
             ));
@@ -1032,71 +1035,17 @@ impl Review {
         cx.notify();
     }
 
-    pub fn close_peek(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.peek = None;
-        self.peek_history.clear();
-        self.peek_highlight = None;
-        self.focus_diff(window, cx);
-        cx.notify();
-    }
-
-    pub fn back(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        match self.peek_history.pop() {
-            Some(previous) => {
-                self.peek = Some(previous);
-                self.peek_highlight = None;
-                cx.notify();
-            }
-            None => self.close_peek(window, cx),
-        }
-    }
-
-    pub(super) fn show_peek(&mut self, peek: Peek, cx: &mut Context<Self>) {
-        if let Some(previous) = self.peek.take() {
-            self.peek_history.push(previous);
-            if self.peek_history.len() > 20 {
-                self.peek_history.remove(0);
-            }
-        }
-        self.peek = Some(peek);
-        cx.notify();
-    }
-
     fn render_diff(&mut self, cx: &mut Context<Self>) -> AnyElement {
         if self.loading && self.loaded.is_none() {
-            return v_flex()
-                .size_full()
-                .items_center()
-                .justify_center()
-                .gap_4()
-                .child(super::loading::large("review-loading", cx))
-                .child(
-                    div()
-                        .text_sm()
-                        .text_color(cx.theme().muted_foreground)
-                        .child(format!("Loading {}…", self.reference)),
-                )
-                .into_any_element();
+            let label = format!("Loading {}…", self.reference);
+            return super::loading::placeholder("review-loading", label, cx);
         }
-        if self.revision_loading && self.revision_files.is_empty() {
-            let title = self
-                .revision
-                .as_ref()
-                .map(|revision| revision.title())
-                .unwrap_or_default();
-            return v_flex()
-                .size_full()
-                .items_center()
-                .justify_center()
-                .gap_4()
-                .child(super::loading::large("revision-loading", cx))
-                .child(
-                    div()
-                        .text_sm()
-                        .text_color(cx.theme().muted_foreground)
-                        .child(format!("Comparing {title}…")),
-                )
-                .into_any_element();
+        if let Some(shown) = &self.shown
+            && shown.loading
+            && shown.files.is_empty()
+        {
+            let label = format!("Comparing {}…", shown.revision.title());
+            return super::loading::placeholder("revision-loading", label, cx);
         }
         if let Some(error) = &self.error
             && self.loaded.is_none()
@@ -1150,7 +1099,7 @@ impl Review {
         let add_model = this.clone();
         let line_hover_model = this.clone();
         let viewed = Arc::new(self.viewed.clone());
-        let files: Arc<HashMap<String, ChangedFile>> = Arc::new(if self.revision.is_some() {
+        let files: Arc<HashMap<String, ChangedFile>> = Arc::new(if self.shown.is_some() {
             HashMap::new()
         } else {
             self.files()
@@ -1162,8 +1111,7 @@ impl Review {
         let detected = self.detected_languages();
         let overrides = Arc::new(self.language_overrides.clone());
         let previewing = Arc::new(previews.keys().cloned().collect::<HashSet<_>>());
-        let mut decorations = self.lsp.decorations();
-        decorations.extend(self.rebased_decorations(cx));
+        let decorations = self.rebased_decorations(cx);
         let mut span_highlights = self.lsp.span_highlights();
         span_highlights.extend(self.search_highlights(cx));
         let text_cursor = self.lsp.text_cursor();
@@ -1197,9 +1145,7 @@ impl Review {
             .render_header_suffix(move |file, _, cx| {
                 let path = file.path().to_string();
                 let changed = files.get(&path).cloned();
-                let is_viewed = changed
-                    .as_ref()
-                    .is_some_and(|f| viewed.get(&f.path) == Some(&f.blob_sha));
+                let is_viewed = changed.as_ref().is_some_and(|f| viewed.contains(f));
                 let entity = header_entity.clone();
                 let controls = super::syntax::render_file_controls(
                     file,
@@ -1265,99 +1211,6 @@ impl Review {
             })
             .size_full()
             .into_any_element()
-    }
-
-    fn render_peek(&mut self, cx: &mut Context<Self>) -> Option<AnyElement> {
-        let peek = self.peek.as_ref()?;
-        let title = peek.title.clone();
-        let history = self.peek_history.len();
-        let multi_file = peek.diff.read(cx).files().len() > 1;
-        let peek_decorations: Vec<gpui_kit::component::diff::DiffDecoration> = self
-            .peek_highlight
-            .clone()
-            .map(|range| vec![gpui_kit::component::diff::DiffDecoration::new(range)])
-            .unwrap_or_default();
-        let hover_model = cx.entity().downgrade();
-        let click_model = cx.entity().downgrade();
-        Some(
-            v_flex()
-                .size_full()
-                .min_h_0()
-                .border_t_1()
-                .border_color(cx.theme().border)
-                .child(
-                    h_flex()
-                        .h_8()
-                        .flex_none()
-                        .px_3()
-                        .gap_2()
-                        .bg(cx.theme().secondary)
-                        .border_b_1()
-                        .border_color(cx.theme().border)
-                        .child(
-                            Icon::new(gpui_kit::assets::IconName::Locate)
-                                .small()
-                                .text_color(cx.theme().muted_foreground),
-                        )
-                        .child(div().text_xs().font_medium().child(title))
-                        .child(div().flex_1())
-                        .when(history > 0, |this| {
-                            this.child(
-                                Button::new("peek-back")
-                                    .ghost()
-                                    .xsmall()
-                                    .icon(IconName::ArrowLeft)
-                                    .label("Back")
-                                    .tooltip_with_action("Back", &Back, Some(CONTEXT))
-                                    .on_click(
-                                        cx.listener(|this, _, window, cx| this.back(window, cx)),
-                                    ),
-                            )
-                        })
-                        .child(
-                            Button::new("peek-close")
-                                .ghost()
-                                .xsmall()
-                                .icon(IconName::Close)
-                                .accessibility_label("Close peek")
-                                .tooltip_with_action("Close", &ClosePeek, Some(CONTEXT))
-                                .on_click(
-                                    cx.listener(|this, _, window, cx| this.close_peek(window, cx)),
-                                ),
-                        ),
-                )
-                .child(
-                    div().flex_1().min_h_0().child(
-                        Diff::new(&peek.diff)
-                            .line_number(true)
-                            .soft_wrap(self.wrap)
-                            .hunk_separator(DiffHunkSeparator::Simple)
-                            .change_indicator(DiffChangeIndicator::Bars)
-                            .header_visible(multi_file)
-                            .decorations(peek_decorations)
-                            .span_highlights(self.lsp.span_highlights())
-                            .when_some(self.lsp.text_cursor(), |this, cursor| {
-                                this.text_cursor(cursor)
-                            })
-                            .on_text_hover(move |position, modifiers, window, cx| {
-                                let position = position.cloned();
-                                let _ = hover_model.update(cx, |this, cx| {
-                                    this.text_hovered(position, modifiers, window, cx)
-                                });
-                            })
-                            .on_text_click(move |position, event, window, cx| {
-                                let position = position.clone();
-                                click_model
-                                    .update(cx, |this, cx| {
-                                        this.text_clicked(position, event, window, cx)
-                                    })
-                                    .unwrap_or(false)
-                            })
-                            .size_full(),
-                    ),
-                )
-                .into_any_element(),
-        )
     }
 }
 
