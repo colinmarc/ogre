@@ -81,7 +81,7 @@ impl Workspace {
     ) -> Self {
         window.set_window_title("ogre");
         Theme::sync_scrollbar_appearance(cx);
-        let inbox = cx.new(|cx| InboxView::new(client.clone(), store.clone(), None, cx));
+        let inbox = cx.new(|cx| InboxView::new(client.clone(), store.clone(), None, window, cx));
         let subscriptions = vec![
             cx.subscribe_in(
                 &inbox,
@@ -113,7 +113,7 @@ impl Workspace {
         };
         match initial {
             Some(reference) => this.open_pull(reference, window, cx),
-            None => this.inbox.read(cx).focus_handle(cx).focus(window, cx),
+            None => this.focus_inbox(window, cx),
         }
         this
     }
@@ -226,8 +226,19 @@ impl Workspace {
             self.sidebar_visible = true;
             self.sidebar_tab = SidebarTab::Inbox;
         }
-        self.inbox.read(cx).focus_handle(cx).focus(window, cx);
+        self.focus_inbox(window, cx);
         cx.notify();
+    }
+
+    /// Moves the keyboard to the inbox: to its filter when the inbox is the
+    /// whole window, ready to search, and to the list when it is the sidebar.
+    fn focus_inbox(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.current.is_some() {
+            self.inbox.read(cx).focus_handle(cx).focus(window, cx);
+        } else {
+            self.inbox
+                .update(cx, |inbox, cx| inbox.focus_filter(window, cx));
+        }
     }
 
     fn show_tab(&mut self, tab: SidebarTab, cx: &mut Context<Self>) {
@@ -257,7 +268,7 @@ impl Workspace {
     fn focus_main(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         match self.current_review() {
             Some(review) => review.update(cx, |review, cx| review.focus_diff(window, cx)),
-            None => self.inbox.read(cx).focus_handle(cx).focus(window, cx),
+            None => self.focus_inbox(window, cx),
         }
     }
 
@@ -269,7 +280,7 @@ impl Workspace {
             inbox.set_current(None, cx);
             inbox.refresh(cx);
         });
-        self.inbox.read(cx).focus_handle(cx).focus(window, cx);
+        self.focus_inbox(window, cx);
         cx.notify();
     }
 
@@ -316,7 +327,7 @@ impl Workspace {
     }
 
     fn list_move(&mut self, direction: isize, window: &mut Window, cx: &mut Context<Self>) {
-        if self.inbox.read(cx).focus_handle(cx).is_focused(window) {
+        if self.inbox.read(cx).has_focus(window, cx) {
             self.inbox
                 .update(cx, |inbox, cx| inbox.move_selection(direction, cx));
         } else {
@@ -331,7 +342,7 @@ impl Workspace {
     }
 
     fn list_confirm(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.inbox.read(cx).focus_handle(cx).is_focused(window) {
+        if self.inbox.read(cx).has_focus(window, cx) {
             self.inbox.update(cx, |inbox, cx| inbox.open_selected(cx));
         } else {
             self.with_review(cx, |review, cx| review.focus_diff(window, cx));
@@ -631,7 +642,7 @@ impl Render for Workspace {
             .on_action(cx.listener(|this, _: &Escape, window, cx| this.escape(window, cx)))
             .on_action(cx.listener(|this, _: &IgnorePull, window, cx| {
                 if this.sidebar_tab == SidebarTab::Inbox
-                    || this.inbox.read(cx).focus_handle(cx).is_focused(window)
+                    || this.inbox.read(cx).has_focus(window, cx)
                 {
                     this.inbox
                         .update(cx, |inbox, cx| inbox.toggle_selected_ignored(cx))

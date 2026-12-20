@@ -11,6 +11,19 @@ pub struct InboxEntry {
     pub ignored: bool,
 }
 
+impl InboxEntry {
+    /// Whether every word of `query` appears in the title, the author or the
+    /// reference (`owner/repo#123`), ignoring case.
+    pub fn matches(&self, query: &str) -> bool {
+        let pull = &self.pull;
+        let haystack =
+            format!("{}\n{}\n{}", pull.title, pull.author, pull.reference).to_lowercase();
+        query
+            .split_whitespace()
+            .all(|word| haystack.contains(&word.to_lowercase()))
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct InboxSection {
     pub title: String,
@@ -121,6 +134,35 @@ mod tests {
         // An update that doesn't end with me is unread, whatever caused it.
         assert!(summary(pushed, Some("2024-05-01T00:00:00Z"), false).changed_since(visit));
         assert!(summary(pushed, None, false).changed_since(visit));
+    }
+
+    #[test]
+    fn a_filter_matches_title_author_and_reference() {
+        let mut pull = summary("2024-05-01T00:00:00Z", None, false);
+        pull.title = "Fix the Frobnicator".into();
+        pull.author = "alice".into();
+        pull.reference.number = 123;
+        let entry = InboxEntry {
+            pull,
+            unread: false,
+            ignored: false,
+        };
+        for query in [
+            "",
+            "  ",
+            "frob",
+            "ALICE",
+            "123",
+            "#123",
+            "o/r",
+            "r#12",
+            "fix alice #123",
+        ] {
+            assert!(entry.matches(query), "{query:?}");
+        }
+        for query in ["bob", "#124", "fix bob", "alice fix the frobnicator today"] {
+            assert!(!entry.matches(query), "{query:?}");
+        }
     }
 
     #[test]

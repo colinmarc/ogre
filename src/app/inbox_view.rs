@@ -1,14 +1,18 @@
 use std::sync::Arc;
 
 use gpui_kit::component::{
-    ActiveTheme as _, Icon, IconName, Sizable as _, StyledExt as _, button::Button, h_flex,
-    scroll::Scrollbar, v_flex,
+    ActiveTheme as _, Icon, IconName, Sizable as _, StyledExt as _,
+    button::Button,
+    h_flex,
+    input::{Input, InputEvent, InputState, MoveDown, MoveUp},
+    scroll::Scrollbar,
+    v_flex,
 };
 use gpui_kit::{
-    AnyElement, App, AppContext as _, Context, EventEmitter, FocusHandle, Focusable,
+    AnyElement, App, AppContext as _, Context, Entity, EventEmitter, FocusHandle, Focusable,
     InteractiveElement as _, IntoElement, MouseButton, ParentElement as _, Render, ScrollStrategy,
-    SharedString, StatefulInteractiveElement as _, Styled as _, Task, UniformListScrollHandle,
-    Window, div, prelude::FluentBuilder as _, uniform_list,
+    SharedString, StatefulInteractiveElement as _, Styled as _, Subscription, Task,
+    UniformListScrollHandle, Window, div, prelude::FluentBuilder as _, uniform_list,
 };
 
 use crate::format::{plural, relative};
@@ -34,6 +38,7 @@ pub struct InboxView {
     repo: Option<String>,
     sections: Vec<InboxSection>,
     show_ignored: bool,
+    filter: Entity<InputState>,
     rows: Arc<Vec<Row>>,
     selected: Option<usize>,
     current: Option<PullRef>,
@@ -43,6 +48,7 @@ pub struct InboxView {
     scroll: UniformListScrollHandle,
     revision: usize,
     _task: Task<()>,
+    _subscription: Subscription,
 }
 
 impl EventEmitter<InboxEvent> for InboxView {}
@@ -54,13 +60,30 @@ impl Focusable for InboxView {
 }
 
 impl InboxView {
-    pub fn new(client: Client, store: Store, repo: Option<String>, cx: &mut Context<Self>) -> Self {
+    pub fn new(
+        client: Client,
+        store: Store,
+        repo: Option<String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let filter = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("Filter by title, author or number")
+                .clean_on_escape()
+        });
+        let subscription = cx.subscribe(&filter, |this, _, event, cx| match event {
+            InputEvent::Change => this.filter_changed(cx),
+            InputEvent::PressEnter { .. } => this.open_selected(cx),
+            _ => {}
+        });
         let mut this = Self {
             client,
             store,
             repo,
             sections: Vec::new(),
             show_ignored: false,
+            filter,
             rows: Arc::default(),
             selected: None,
             current: None,
@@ -70,6 +93,7 @@ impl InboxView {
             scroll: UniformListScrollHandle::new(),
             revision: 0,
             _task: Task::ready(()),
+            _subscription: subscription,
         };
         this.refresh(cx);
         this
@@ -98,7 +122,10 @@ impl InboxView {
                 }
                 this.loading = false;
                 match result {
-                    Ok(sections) => this.install(sections),
+                    Ok(sections) => {
+                        this.sections = sections;
+                        this.rebuild_rows(cx);
+                    }
                     Err(error) => this.error = Some(format!("{error:#}")),
                 }
                 cx.notify();
@@ -107,12 +134,39 @@ impl InboxView {
         cx.notify();
     }
 
-    fn install(&mut self, sections: Vec<InboxSection>) {
-        self.sections = sections;
-        self.rebuild_rows();
+    /// Puts the cursor in the filter field, with what's there selected so
+    /// that typing starts a new search.
+    pub fn focus_filter(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.filter.update(cx, |filter, cx| {
+            filter.focus(window, cx);
+            filter.select_all(window, cx);
+        });
     }
 
-    fn rebuild_rows(&mut self) {
+    /// Whether the keyboard is in the list or in its filter field.
+    pub fn has_focus(&self, window: &Window, cx: &App) -> bool {
+        self.focus_handle.is_focused(window)
+            || self.filter.read(cx).focus_handle(cx).is_focused(window)
+    }
+
+    fn filter_changed(&mut self, cx: &mut Context<Self>) {
+        // The best match is the first one, not wherever the selection was.
+        self.selected = None;
+        self.rebuild_rows(cx);
+        self.scroll.scroll_to_item(0, ScrollStrategy::Top);
+        cx.notify();
+    }
+
+    /// The pull requests the inbox lists when nothing is filtered out.
+    fn listed(&self) -> impl Iterator<Item = &InboxEntry> {
+        self.sections
+            .iter()
+            .flat_map(|section| section.pulls.iter())
+            .filter(|entry| self.show_ignored || !entry.ignored)
+    }
+
+    fn rebuild_rows(&mut self, cx: &App) {
+        let query = self.filter.read(cx).value();
         let selected_ref = self.selected_pull().map(|p| p.reference.clone());
         let previous_ix = self.selected;
         let mut rows = Vec::new();
@@ -121,6 +175,7 @@ impl InboxView {
                 .pulls
                 .iter()
                 .filter(|entry| self.show_ignored || !entry.ignored)
+                .filter(|entry| entry.matches(&query))
                 .collect();
             if entries.is_empty() {
                 continue;
@@ -173,7 +228,7 @@ impl InboxView {
         } else {
             format!("{reference} is back in your inbox")
         }));
-        self.rebuild_rows();
+        self.rebuild_rows(cx);
         cx.notify();
     }
 
@@ -190,7 +245,7 @@ impl InboxView {
         } else {
             "Hiding ignored pull requests".into()
         }));
-        self.rebuild_rows();
+        self.rebuild_rows(cx);
         cx.notify();
     }
 
@@ -212,9 +267,8 @@ impl InboxView {
     }
 
     pub fn unread_count(&self) -> usize {
-        self.rows
-            .iter()
-            .filter(|row| matches!(row, Row::Pull(entry) if entry.unread && !entry.ignored))
+        self.listed()
+            .filter(|entry| entry.unread && !entry.ignored)
             .count()
     }
 
@@ -259,37 +313,32 @@ impl InboxView {
             }
         }
         if was_unread {
-            self.rebuild_rows();
+            self.rebuild_rows(cx);
             cx.notify();
         }
         was_unread
     }
 
     pub fn mark_all_read(&mut self, cx: &mut Context<Self>) {
-        let mut rows = (*self.rows).clone();
-        for row in rows.iter_mut() {
-            if let Row::Pull(entry) = row
-                && entry.unread
-            {
-                if let Err(error) = self.store.mark_visited(&entry.pull.reference) {
-                    log::warn!("marking {} read failed: {error:#}", entry.pull.reference);
-                    continue;
-                }
-                entry.unread = false;
+        let show_ignored = self.show_ignored;
+        for entry in self
+            .sections
+            .iter_mut()
+            .flat_map(|section| section.pulls.iter_mut())
+            .filter(|entry| entry.unread && (show_ignored || !entry.ignored))
+        {
+            if let Err(error) = self.store.mark_visited(&entry.pull.reference) {
+                log::warn!("marking {} read failed: {error:#}", entry.pull.reference);
+                continue;
             }
+            entry.unread = false;
         }
-        self.rows = Arc::new(rows);
+        self.rebuild_rows(cx);
         cx.notify();
     }
 
     pub fn entries(&self) -> Vec<InboxEntry> {
-        self.rows
-            .iter()
-            .filter_map(|row| match row {
-                Row::Pull(entry) => Some(entry.clone()),
-                Row::Header(..) => None,
-            })
-            .collect()
+        self.listed().cloned().collect()
     }
 
     fn render_row(
@@ -454,7 +503,8 @@ impl InboxView {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let rows = self.rows.clone();
-        let focused = self.focus_handle.is_focused(window) && window.last_input_was_keyboard();
+        let focused = self.has_focus(window, cx) && window.last_input_was_keyboard();
+        let filtering = !self.filter.read(cx).value().trim().is_empty();
         let entity = cx.entity().downgrade();
         let body = if self.loading && rows.is_empty() {
             v_flex()
@@ -498,11 +548,19 @@ impl InboxView {
                 .justify_center()
                 .gap_2()
                 .child(
-                    Icon::new(IconName::Inbox)
-                        .size_8()
-                        .text_color(cx.theme().muted_foreground),
+                    Icon::new(if filtering {
+                        IconName::Search
+                    } else {
+                        IconName::Inbox
+                    })
+                    .size_8()
+                    .text_color(cx.theme().muted_foreground),
                 )
-                .child("Nothing waiting on you")
+                .child(if filtering {
+                    "No pull requests match"
+                } else {
+                    "Nothing waiting on you"
+                })
                 .into_any_element()
         } else {
             div()
@@ -526,17 +584,50 @@ impl InboxView {
                 .child(Scrollbar::vertical(&self.scroll))
                 .into_any_element()
         };
-        div()
-            .id("inbox")
+        // The field sits outside the list's key context, so that the list's
+        // single-letter keys are typed into it. The arrows still move the
+        // selection, and enter opens it.
+        let filter = div()
+            .flex_none()
+            .map(|this| {
+                if compact {
+                    this.px_3().pb_2()
+                } else {
+                    this.px_4().py_2()
+                }
+            })
+            .capture_action(cx.listener(|this, _: &MoveUp, _, cx| {
+                cx.stop_propagation();
+                this.move_selection(-1, cx);
+            }))
+            .capture_action(cx.listener(|this, _: &MoveDown, _, cx| {
+                cx.stop_propagation();
+                this.move_selection(1, cx);
+            }))
+            .child(
+                Input::new(&self.filter)
+                    .id("inbox-filter")
+                    .when(compact, |this| this.small())
+                    .cleanable(true)
+                    .prefix(Icon::new(IconName::Search).small()),
+            );
+        v_flex()
             .size_full()
             .min_h_0()
-            .track_focus(&self.focus_handle)
-            .key_context("OgreList")
-            .on_mouse_down(
-                MouseButton::Left,
-                cx.listener(|this, _, window, cx| this.focus_handle.focus(window, cx)),
+            .child(filter)
+            .child(
+                div()
+                    .id("inbox")
+                    .flex_1()
+                    .min_h_0()
+                    .track_focus(&self.focus_handle)
+                    .key_context("OgreList")
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|this, _, window, cx| this.focus_handle.focus(window, cx)),
+                    )
+                    .child(body),
             )
-            .child(body)
             .into_any_element()
     }
 }
