@@ -11,6 +11,10 @@ pub struct PullRef {
     pub number: u64,
 }
 
+/// The scheme of the links the app registers itself for: a pull request's
+/// GitHub URL with this in place of `https://`.
+pub const LINK_SCHEME: &str = "ogre://";
+
 impl PullRef {
     pub fn repo_slug(&self) -> String {
         format!("{}/{}", self.owner, self.repo)
@@ -28,9 +32,10 @@ impl FromStr for PullRef {
 
     fn from_str(s: &str) -> Result<Self, Self::Err> {
         let s = s.trim();
-        let s = s
-            .strip_prefix("https://github.com/")
-            .or_else(|| s.strip_prefix("http://github.com/"))
+        let s = ["https://", "http://", LINK_SCHEME]
+            .iter()
+            .find_map(|scheme| s.strip_prefix(scheme))
+            .and_then(|rest| rest.strip_prefix("github.com/"))
             .or_else(|| s.strip_prefix("github.com/"))
             .unwrap_or(s);
         let (slug, number) = if let Some((slug, rest)) = s.split_once("/pull/") {
@@ -480,11 +485,20 @@ mod tests {
             "  o/r#7  ",
             "github.com/o/r/pull/7",
             "http://github.com/o/r/pull/7?diff=split",
+            "ogre://github.com/o/r/pull/7",
+            "ogre://github.com/o/r/pull/7/files#diff-abc",
             "o/r.git#7",
         ] {
             assert_eq!(text.parse::<PullRef>()?, expected, "{text}");
         }
-        for text in ["o/r", "r#7", "o/r#seven", "o/r/pull/", ""] {
+        for text in [
+            "o/r",
+            "r#7",
+            "o/r#seven",
+            "o/r/pull/",
+            "ogre://github.com/o/r",
+            "",
+        ] {
             assert!(text.parse::<PullRef>().is_err(), "{text}");
         }
         Ok(())

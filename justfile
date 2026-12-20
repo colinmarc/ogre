@@ -27,6 +27,14 @@ bundle:
       <key>CFBundlePackageType</key><string>APPL</string>
       <key>CFBundleExecutable</key><string>ogre</string>
       <key>CFBundleIconFile</key><string>ogre</string>
+      <key>CFBundleURLTypes</key>
+      <array>
+        <dict>
+          <key>CFBundleURLName</key><string>dev.colinmarc.ogre</string>
+          <key>CFBundleTypeRole</key><string>Viewer</string>
+          <key>CFBundleURLSchemes</key><array><string>ogre</string></array>
+        </dict>
+      </array>
       <key>NSHighResolutionCapable</key><true/>
       <key>LSMinimumSystemVersion</key><string>13.0</string>
     </dict>

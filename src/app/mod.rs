@@ -344,7 +344,14 @@ fn driven_offscreen() -> bool {
 }
 
 pub fn run(client: Client, store: Store, config: crate::config::Config, initial: Option<PullRef>) {
-    gpui_kit::application().with_assets(Assets).run(move |cx| {
+    let app = gpui_kit::application().with_assets(Assets);
+    // The system hands over `ogre://` links here, both the one that launched
+    // the app and those opened while it runs.
+    let (links_tx, mut links) = futures::channel::mpsc::unbounded::<Vec<String>>();
+    app.on_open_urls(move |urls| {
+        links_tx.unbounded_send(urls).ok();
+    });
+    app.run(move |cx| {
         gpui_kit::init(cx);
         cx.set_http_client(http::UreqClient::new());
         dock::set_icon();
@@ -367,8 +374,38 @@ pub fn run(client: Client, store: Store, config: crate::config::Config, initial:
             show: !driven_offscreen(),
             ..TitleBar::window_options()
         };
-        gpui_kit::open_window(options, cx, move |window, cx| {
+        let opened = gpui_kit::open_window(options, cx, move |window, cx| {
             cx.new(|cx| Workspace::new(client, store, initial, window, cx))
+        });
+        cx.spawn(async move |cx| {
+            use futures::StreamExt as _;
+
+            let (window, workspace) = opened.await?;
+            while let Some(urls) = links.next().await {
+                for url in urls {
+                    let reference = match url.parse::<PullRef>() {
+                        Ok(reference) => reference,
+                        Err(error) => {
+                            log::warn!("ignoring the link {url:?}: {error:#}");
+                            continue;
+                        }
+                    };
+                    cx.update(|cx| {
+                        if !driven_offscreen() {
+                            cx.activate(true);
+                        }
+                        window.update(cx, |_, window, cx| {
+                            if !driven_offscreen() {
+                                window.activate_window();
+                            }
+                            workspace.update(cx, |workspace, cx| {
+                                workspace.open_pull(reference, window, cx)
+                            });
+                        })
+                    })?;
+                }
+            }
+            anyhow::Ok(())
         })
         .detach_and_log_err(cx);
         cx.activate(true);
