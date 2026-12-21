@@ -44,6 +44,47 @@ pub fn first_line(text: &str) -> &str {
         .unwrap_or("")
 }
 
+/// One line of a comment for a list: its first line, without the Markdown
+/// that would only show as punctuation there.
+pub fn preview(text: &str, max: usize) -> String {
+    truncate(&plain(first_line(text)), max)
+}
+
+/// The same for text with nowhere else to be read in full: all of its lines
+/// run together.
+pub fn preview_all(text: &str, max: usize) -> String {
+    let lines: Vec<&str> = text.split_whitespace().collect();
+    truncate(&plain(&lines.join(" ")), max)
+}
+
+/// A line of Markdown as plain text: no emphasis or code marks, no heading
+/// or list marker, and a link as only its text.
+fn plain(line: &str) -> String {
+    let line = line.trim_start_matches('#').trim_start();
+    let line = ["- ", "* ", "+ "]
+        .iter()
+        .find_map(|marker| line.strip_prefix(marker))
+        .unwrap_or(line);
+    let mut out = String::with_capacity(line.len());
+    let mut rest = line;
+    while let Some(c) = rest.chars().next() {
+        if let Some(after) = rest.strip_prefix("**").or_else(|| rest.strip_prefix('`')) {
+            rest = after;
+        } else if c == '['
+            && let Some((text, after)) = rest[1..].split_once("](")
+            && !text.contains(['[', ']'])
+            && let Some((_, after)) = after.split_once(')')
+        {
+            out.push_str(text);
+            rest = after;
+        } else {
+            out.push(c);
+            rest = &rest[c.len_utf8()..];
+        }
+    }
+    out
+}
+
 pub fn split_path(path: &str) -> (&str, &str) {
     match path.rsplit_once('/') {
         Some((directory, name)) => (directory, name),
@@ -76,6 +117,24 @@ mod tests {
         assert_eq!(first_line("\n> quoted\n  reply  \nmore"), "reply");
         assert_eq!(first_line("> only a quote"), "> only a quote");
         assert_eq!(first_line(""), "");
+    }
+
+    #[test]
+    fn previews_drop_markdown() {
+        assert_eq!(
+            preview("**Apo**: `skip_expectations`: what?\nmore", 80),
+            "Apo: skip_expectations: what?"
+        );
+        assert_eq!(
+            preview("## See [the docs](https://x.y/z) *now*", 80),
+            "See the docs *now*"
+        );
+        assert_eq!(preview("- [ ] a[0] * b", 80), "[ ] a[0] * b");
+        assert_eq!(
+            preview_all("**Apo**:\n\nQuery:  fine", 80),
+            "Apo: Query: fine"
+        );
+        assert_eq!(preview_all("one two three", 8), "one two…");
     }
 
     #[test]

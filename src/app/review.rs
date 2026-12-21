@@ -60,7 +60,17 @@ pub struct Review {
     pub(super) commits_focus: FocusHandle,
     pub(super) search: Option<super::search::Search>,
     pub(super) expanded_activity: HashSet<u64>,
+    /// Notes on the pull request shown in full in the conversation.
+    pub(super) expanded_notes: HashSet<i64>,
+    /// The runs of notes or comments opened up there.
+    pub(super) expanded_groups: HashSet<String>,
     pub(super) conversation_jump: Option<usize>,
+    pub(super) conversation_focus: FocusHandle,
+    /// The row the arrow keys are on in the conversation.
+    pub(super) conversation_cursor: Option<super::conversation::RowKey>,
+    /// The rows they move through, as last drawn, each with its place
+    /// among everything in the list.
+    pub(super) conversation_rows: Vec<(super::conversation::RowKey, usize)>,
     pub(super) threads: Arc<Vec<Thread>>,
     pub(super) drafts: Arc<Vec<DraftComment>>,
     pub(super) notes: Arc<Vec<Note>>,
@@ -143,11 +153,14 @@ impl Review {
         });
         let files_focus = cx.focus_handle().tab_stop(true);
         let commits_focus = cx.focus_handle().tab_stop(true);
+        let conversation_focus = cx.focus_handle().tab_stop(true);
         let subscriptions = vec![
             cx.on_focus(&files_focus, window, |_, _, cx| cx.notify()),
             cx.on_blur(&files_focus, window, |_, _, cx| cx.notify()),
             cx.on_focus(&commits_focus, window, |_, _, cx| cx.notify()),
             cx.on_blur(&commits_focus, window, |_, _, cx| cx.notify()),
+            cx.on_focus(&conversation_focus, window, |_, _, cx| cx.notify()),
+            cx.on_blur(&conversation_focus, window, |_, _, cx| cx.notify()),
             cx.observe(&diff, |this, _, cx| this.diff_changed(cx)),
             cx.subscribe(&diff, |this, _, event: &DiffEvent, cx| {
                 if let DiffEvent::SelectionChanged(Some(range)) = event {
@@ -174,7 +187,12 @@ impl Review {
             commits_focus,
             search: None,
             expanded_activity: HashSet::new(),
+            expanded_notes: HashSet::new(),
+            expanded_groups: HashSet::new(),
             conversation_jump: None,
+            conversation_focus,
+            conversation_cursor: None,
+            conversation_rows: Vec::new(),
             threads: Arc::default(),
             drafts: Arc::default(),
             notes: Arc::default(),

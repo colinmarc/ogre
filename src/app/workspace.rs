@@ -334,6 +334,8 @@ impl Workspace {
             self.with_review(cx, |review, cx| {
                 if review.commits_focus.is_focused(window) {
                     review.move_revision(direction, window, cx)
+                } else if review.conversation_focus.is_focused(window) {
+                    review.move_conversation(direction, window, cx)
                 } else {
                     review.move_file(direction, cx)
                 }
@@ -345,7 +347,13 @@ impl Workspace {
         if self.inbox.read(cx).has_focus(window, cx) {
             self.inbox.update(cx, |inbox, cx| inbox.open_selected(cx));
         } else {
-            self.with_review(cx, |review, cx| review.focus_diff(window, cx));
+            self.with_review(cx, |review, cx| {
+                if review.conversation_focus.is_focused(window) {
+                    review.confirm_conversation(window, cx)
+                } else {
+                    review.focus_diff(window, cx)
+                }
+            });
         }
     }
 

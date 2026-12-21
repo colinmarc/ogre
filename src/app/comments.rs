@@ -708,8 +708,6 @@ impl AnnotationModel {
                     .max_w(gpui_kit::rems(64.))
                     .px_3()
                     .py_1()
-                    .border_l_2()
-                    .border_color(cx.theme().border)
                     .child(
                         h_flex()
                             .h_5()
