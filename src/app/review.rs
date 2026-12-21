@@ -1155,7 +1155,7 @@ impl Review {
             .soft_wrap(self.wrap)
             .hover_highlight(DiffHoverHighlight::LineNumber)
             .hunk_separator(DiffHunkSeparator::Simple)
-            .change_indicator(DiffChangeIndicator::Bars)
+            .change_indicator(DiffChangeIndicator::None)
             .annotations(annotations)
             .render_annotation(move |annotation, window, cx| {
                 match previews.get(annotation.path()).filter(|_| {

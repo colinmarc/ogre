@@ -184,7 +184,7 @@ impl Review {
                             .line_number(true)
                             .soft_wrap(self.wrap)
                             .hunk_separator(DiffHunkSeparator::Simple)
-                            .change_indicator(DiffChangeIndicator::Bars)
+                            .change_indicator(DiffChangeIndicator::None)
                             .header_visible(multi_file)
                             .decorations(peek_decorations)
                             .span_highlights(self.lsp.span_highlights(cx))
