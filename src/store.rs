@@ -7,7 +7,9 @@ use jiff::{SignedDuration, Timestamp};
 use rusqlite::{Connection, OptionalExtension as _, params};
 
 use crate::config::DiffLayout;
-use crate::model::{CommitRange, DraftComment, Note, NoteLocation, PullRef, ReviewVerdict, Side};
+use crate::model::{
+    CommitRange, DraftComment, Note, NoteLocation, Priority, PullRef, ReviewVerdict, Side,
+};
 
 const VISIT_ROTATION: SignedDuration = SignedDuration::from_mins(20);
 
@@ -357,7 +359,7 @@ impl Store {
         let key = pull.to_string();
         self.with(|c| {
             let mut statement = c.prepare(
-                "SELECT id, path, side, start_line, line, body, by_agent, created_at, from_sha, to_sha FROM notes WHERE pull = ?1 ORDER BY id",
+                "SELECT id, path, side, start_line, line, body, by_agent, created_at, from_sha, to_sha, priority FROM notes WHERE pull = ?1 ORDER BY id",
             )?;
             let rows = statement.query_map(params![key], |row| {
                 Ok((
@@ -371,11 +373,13 @@ impl Store {
                     row.get::<_, String>(7)?,
                     row.get::<_, Option<String>>(8)?,
                     row.get::<_, Option<String>>(9)?,
+                    row.get::<_, Option<String>>(10)?,
                 ))
             })?;
             let mut notes = Vec::new();
             for row in rows {
-                let (id, path, side, start_line, line, body, by_agent, created_at, from, to) = row?;
+                let (id, path, side, start_line, line, body, by_agent, created_at, from, to, priority) =
+                    row?;
                 notes.push(Note {
                     id,
                     at: path.zip(line).map(|(path, line)| NoteLocation {
@@ -391,6 +395,7 @@ impl Store {
                     }),
                     body,
                     by_agent,
+                    priority: priority.and_then(|p| p.parse::<Priority>().ok()),
                     created_at: created_at.parse()?,
                 });
             }
@@ -404,7 +409,7 @@ impl Store {
         let on = at.and_then(|at| at.on.as_ref());
         self.with(|c| {
             c.execute(
-                "INSERT INTO notes (pull, path, side, start_line, line, body, by_agent, created_at, from_sha, to_sha) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+                "INSERT INTO notes (pull, path, side, start_line, line, body, by_agent, created_at, from_sha, to_sha, priority) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
                 params![
                     key,
                     at.map(|at| at.path.as_str()),
@@ -416,6 +421,7 @@ impl Store {
                     note.created_at.to_string(),
                     on.map(|on| on.from.as_str()),
                     on.map(|on| on.to.as_str()),
+                    note.priority.map(Priority::name),
                 ],
             )?;
             Ok(c.last_insert_rowid())
@@ -526,12 +532,16 @@ impl Store {
 /// made by earlier versions lack.
 fn prepare(connection: &Connection) -> Result<()> {
     connection.execute_batch(SCHEMA)?;
-    for column in ["from_sha", "to_sha"] {
+    for (table, column) in [
+        ("drafts", "from_sha"),
+        ("drafts", "to_sha"),
+        ("notes", "priority"),
+    ] {
         let exists = connection
-            .prepare("SELECT 1 FROM pragma_table_info('drafts') WHERE name = ?1")?
-            .exists(params![column])?;
+            .prepare("SELECT 1 FROM pragma_table_info(?1) WHERE name = ?2")?
+            .exists(params![table, column])?;
         if !exists {
-            connection.execute_batch(&format!("ALTER TABLE drafts ADD COLUMN {column} TEXT"))?;
+            connection.execute_batch(&format!("ALTER TABLE {table} ADD COLUMN {column} TEXT"))?;
         }
     }
     Ok(())
@@ -583,7 +593,8 @@ CREATE TABLE IF NOT EXISTS notes (
     by_agent INTEGER NOT NULL DEFAULT 0,
     created_at TEXT NOT NULL,
     from_sha TEXT,
-    to_sha TEXT
+    to_sha TEXT,
+    priority TEXT
 );
 CREATE INDEX IF NOT EXISTS notes_pull ON notes (pull);
 CREATE TABLE IF NOT EXISTS draft_reviews (
@@ -884,12 +895,14 @@ mod tests {
             }),
             body: "check this".into(),
             by_agent: true,
+            priority: Some(Priority::P2),
             created_at: Timestamp::now(),
         };
         let on_pull = Note {
             at: None,
             body: "overall".into(),
             by_agent: false,
+            priority: None,
             ..on_lines.clone()
         };
         let first = store.insert_note(&pull(), &on_lines)?;
@@ -901,6 +914,10 @@ mod tests {
         assert_eq!(notes.len(), 2);
         assert_eq!(notes[0].at, on_lines.at);
         assert_eq!((notes[0].by_agent, notes[0].author()), (true, "agent"));
+        assert_eq!(
+            (notes[0].priority, notes[1].priority),
+            (Some(Priority::P2), None)
+        );
         assert_eq!(notes[1].at, None);
         assert_eq!(notes[1].body, "overall: fine");
         assert_eq!((notes[1].by_agent, notes[1].author()), (false, "you"));

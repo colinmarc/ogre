@@ -22,7 +22,9 @@ use jiff::Timestamp;
 use super::reactions::{reaction_picker, reaction_pills};
 use super::review::{Review, ReviewEvent, diff_side};
 use crate::format::{absolute, relative};
-use crate::model::{Comment, CommitRange, DraftComment, Note, NoteLocation, Side, Thread};
+use crate::model::{
+    Comment, CommitRange, DraftComment, Note, NoteLocation, Priority, Side, Thread,
+};
 use crate::session::Shown;
 
 #[derive(Clone, Debug)]
@@ -122,6 +124,7 @@ impl EditorTarget {
             }),
             body,
             by_agent: false,
+            priority: None,
             created_at: Timestamp::now(),
         })
     }
@@ -713,6 +716,7 @@ impl AnnotationModel {
                             .gap_1p5()
                             .text_xs()
                             .text_color(muted)
+                            .children(priority_dot(note.priority, cx))
                             .child(if note.by_agent {
                                 "Private note from an agent"
                             } else {
@@ -1236,6 +1240,15 @@ fn initials_avatar(initial: String, color: gpui_kit::Hsla) -> AnyElement {
 /// of a button whose shortcut isn't bound to an action.
 pub fn shortcut_hint(stroke: &'static str) -> String {
     Kbd::format(&gpui_kit::Keystroke::parse(stroke).expect("valid keystroke"))
+}
+
+/// The dot beside a note with a priority: red for P1, yellow for the rest.
+pub(super) fn priority_dot(priority: Option<Priority>, cx: &App) -> Option<gpui_kit::Div> {
+    let color = match priority? {
+        Priority::P1 => cx.theme().danger,
+        Priority::P2 | Priority::P3 => cx.theme().warning,
+    };
+    Some(div().flex_none().size_1p5().rounded_full().bg(color))
 }
 
 #[cfg(test)]

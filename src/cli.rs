@@ -8,7 +8,7 @@ use crate::format::{relative, short_sha, truncate};
 use crate::github::Client;
 use crate::inbox;
 use crate::model::{
-    Commit, CommitRange, DraftComment, Note, NoteLocation, PullRef, ReviewVerdict, Side,
+    Commit, CommitRange, DraftComment, Note, NoteLocation, Priority, PullRef, ReviewVerdict, Side,
 };
 use crate::session::{self, Loaded, TimelineItem, Visiting};
 use crate::store::Store;
@@ -75,9 +75,15 @@ pub enum Command {
         by_agent: bool,
         #[arg(
             long,
+            value_name = "P1|P2|P3",
+            help = "How much the note matters: P1 the most, P3 the least"
+        )]
+        priority: Option<Priority>,
+        #[arg(
+            long,
             value_name = "ID",
             help = "Delete the note with this id instead of adding one",
-            conflicts_with_all = ["message", "by_agent", "path"]
+            conflicts_with_all = ["message", "by_agent", "priority", "path"]
         )]
         delete: Option<i64>,
     },
@@ -197,6 +203,7 @@ pub fn run(command: Command) -> Result<()> {
             at,
             message,
             by_agent,
+            priority,
             delete: None,
         } => {
             let reference = pull.parse()?;
@@ -211,7 +218,7 @@ pub fn run(command: Command) -> Result<()> {
                 }
                 None => None,
             };
-            let id = store.insert_note(&reference, &at.note(body, by_agent, on))?;
+            let id = store.insert_note(&reference, &at.note(body, by_agent, priority, on))?;
             Ok(writeln!(out, "added private note {id}")?)
         }
         Command::Notes { pull } => print_notes(&mut out, &store.notes(&pull.parse()?)?),
@@ -346,8 +353,11 @@ fn print_notes(out: &mut impl Write, notes: &[Note]) -> Result<()> {
         };
         writeln!(
             out,
-            "[{}] {location} by {}, {}\n    {}",
+            "[{}] {}{location} by {}, {}\n    {}",
             note.id,
+            note.priority
+                .map(|p| format!("{} ", p.name()))
+                .unwrap_or_default(),
             note.author(),
             match relative(note.created_at).as_str() {
                 "now" => "just now".to_string(),
@@ -398,7 +408,13 @@ impl CommentLocation {
 }
 
 impl NoteAt {
-    fn note(self, body: String, by_agent: bool, on: Option<CommitRange>) -> Note {
+    fn note(
+        self,
+        body: String,
+        by_agent: bool,
+        priority: Option<Priority>,
+        on: Option<CommitRange>,
+    ) -> Note {
         let side = if self.side == "left" {
             Side::Left
         } else {
@@ -415,6 +431,7 @@ impl NoteAt {
             }),
             body,
             by_agent,
+            priority,
             created_at: Timestamp::now(),
         }
     }
@@ -738,19 +755,23 @@ mod tests {
     fn note_arguments_parse() {
         let parse =
             |args: &[&str]| Cli::try_parse_from([&["ogre", "note", "o/r#1"], args].concat());
-        match parse(&["-m", "hi", "--by-agent"]).unwrap().command {
+        match parse(&["-m", "hi", "--by-agent", "--priority", "p2"])
+            .unwrap()
+            .command
+        {
             Some(Command::Note {
                 at,
                 message,
                 by_agent,
+                priority,
                 delete,
                 ..
             }) => {
                 assert_eq!(
-                    (message.as_deref(), by_agent, delete),
-                    (Some("hi"), true, None)
+                    (message.as_deref(), by_agent, priority, delete),
+                    (Some("hi"), true, Some(Priority::P2), None)
                 );
-                assert_eq!(at.note("hi".into(), true, None).at, None);
+                assert_eq!(at.note("hi".into(), true, priority, None).at, None);
             }
             other => panic!("unexpected {other:?}"),
         }
@@ -766,6 +787,9 @@ mod tests {
             &["-m", "x", "--commit", "abc"],
             &["-m", "x", "--delete", "4"],
             &["--delete", "4", "--by-agent"],
+            &["--delete", "4", "--priority", "P1"],
+            &["-m", "x", "--priority", "P4"],
+            &["-m", "x", "--priority", "high"],
         ] {
             assert!(parse(args).is_err(), "{args:?}");
         }
@@ -781,20 +805,22 @@ mod tests {
             commit: None,
         };
         let on = commit_range(&[commit("abcdef0123", Some("parent"), 1)], "abc").unwrap();
-        let mut mine = at(Some("a.rs"), "left", Some(7)).note("one\ntwo".into(), false, Some(on));
+        let mut mine =
+            at(Some("a.rs"), "left", Some(7)).note("one\ntwo".into(), false, None, Some(on));
         mine.id = 1;
         let location = mine.at.as_ref().unwrap();
         assert_eq!(
             (location.side, location.start_line, location.line),
             (Side::Left, Some(7), 9)
         );
-        let mut agents = at(None, "right", None).note("three".into(), true, None);
+        let mut agents =
+            at(None, "right", None).note("three".into(), true, Some(Priority::P1), None);
         agents.id = 2;
         let mut out = Vec::new();
         print_notes(&mut out, &[mine, agents]).unwrap();
         assert_eq!(
             String::from_utf8(out).unwrap(),
-            "[1] a.rs:7-9 (Left of abcdef0) by you, just now\n    one\n    two\n[2] pull request by agent, just now\n    three\n"
+            "[1] a.rs:7-9 (Left of abcdef0) by you, just now\n    one\n    two\n[2] P1 pull request by agent, just now\n    three\n"
         );
     }
 

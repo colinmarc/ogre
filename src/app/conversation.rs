@@ -224,6 +224,7 @@ impl Review {
                         .text_color(muted)
                         // Quieter than a thread: no avatar, and a name only
                         // for a note that isn't the reviewer's own.
+                        .children(super::comments::priority_dot(note.priority, cx))
                         .when(note.by_agent, |this| this.child("agent"))
                         .child(
                             div()
