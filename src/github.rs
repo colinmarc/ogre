@@ -361,7 +361,7 @@ fn expand(query: &str) -> String {
     query
         .replace(
             "REVIEW_COMMENT_FIELDS",
-            &format!("{COMMENT_FIELDS} diffHunk originalCommit {{ oid }}"),
+            &format!("{COMMENT_FIELDS} diffHunk originalCommit {{ oid }} pullRequestReview {{ databaseId }}"),
         )
         .replace("COMMENT_FIELDS", COMMENT_FIELDS)
 }
@@ -630,6 +630,9 @@ fn parse_comment(node: &Value) -> Result<Comment> {
         created_at: timestamp_at(node, "/createdAt")?,
         url: str_at(node, "/url").to_string(),
         diff_hunk: node["diffHunk"].as_str().map(str::to_string),
+        review_id: node
+            .pointer("/pullRequestReview/databaseId")
+            .and_then(Value::as_u64),
         reactions: parse_reactions(node),
     })
 }

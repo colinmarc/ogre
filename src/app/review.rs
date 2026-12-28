@@ -15,11 +15,11 @@ use gpui_kit::component::{
 };
 use gpui_kit::{
     AnyElement, AppContext as _, Context, Entity, EventEmitter, FocusHandle, Focusable as _,
-    IntoElement, ParentElement as _, Render, ScrollHandle, ScrollStrategy, SharedString,
-    Styled as _, Subscription, Task, UniformListScrollHandle, Window, div,
-    prelude::FluentBuilder as _,
+    IntoElement, ParentElement as _, Render, ScrollStrategy, SharedString, Styled as _,
+    Subscription, Task, UniformListScrollHandle, Window, div, prelude::FluentBuilder as _,
 };
 
+use super::activity::{ListNav, RowKey};
 use super::comments::{AnnotationModel, CommentEditor, EditorTarget};
 use super::lsp_view::LspView;
 use super::peek::{Peek, PeekStack};
@@ -33,7 +33,7 @@ use crate::session::{
 use crate::store::Store;
 
 pub enum ReviewEvent {
-    ShowConversation,
+    ShowActivity,
     Status(String),
     Notify(String),
     Title(String),
@@ -60,15 +60,18 @@ pub struct Review {
     pub(super) commits_focus: FocusHandle,
     pub(super) search: Option<super::search::Search>,
     pub(super) expanded_activity: HashSet<u64>,
-    /// The runs of notes or comments opened up there.
-    pub(super) expanded_groups: HashSet<String>,
-    pub(super) conversation_jump: Option<usize>,
-    pub(super) conversation_focus: FocusHandle,
-    /// The row the arrow keys are on in the conversation.
-    pub(super) conversation_cursor: Option<super::conversation::RowKey>,
-    /// The rows they move through, as last drawn, each with its place
-    /// among everything in the list.
-    pub(super) conversation_rows: Vec<(super::conversation::RowKey, usize)>,
+    /// What happened on the pull request, in order.
+    pub(super) activity: ListNav,
+    /// Set for the activity to open on what is new, or on the latest.
+    pub(super) activity_placed: bool,
+    /// What has been written on it, in the order of the diff.
+    pub(super) comment_list: ListNav,
+    /// Set for that list to scroll to the thread the diff has moved to.
+    pub(super) comment_list_follow: bool,
+    /// Whether it includes threads that are resolved.
+    pub(super) show_resolved: bool,
+    /// Whether it is cut down to what is new since the last visit.
+    pub(super) only_new: bool,
     pub(super) threads: Arc<Vec<Thread>>,
     pub(super) drafts: Arc<Vec<DraftComment>>,
     pub(super) notes: Arc<Vec<Note>>,
@@ -83,7 +86,6 @@ pub struct Review {
     pub(super) hovered_line: Option<DiffLinePosition>,
     pub(super) files_focus: FocusHandle,
     pub(super) files_scroll: UniformListScrollHandle,
-    pub(super) conversation_scroll: ScrollHandle,
     pub(super) wrap: bool,
     pub(super) line_numbers: bool,
     pub(super) header_visible: bool,
@@ -153,14 +155,17 @@ impl Review {
         });
         let files_focus = cx.focus_handle().tab_stop(true);
         let commits_focus = cx.focus_handle().tab_stop(true);
-        let conversation_focus = cx.focus_handle().tab_stop(true);
+        let activity_focus = cx.focus_handle().tab_stop(true);
+        let comments_focus = cx.focus_handle().tab_stop(true);
         let subscriptions = vec![
             cx.on_focus(&files_focus, window, |_, _, cx| cx.notify()),
             cx.on_blur(&files_focus, window, |_, _, cx| cx.notify()),
             cx.on_focus(&commits_focus, window, |_, _, cx| cx.notify()),
             cx.on_blur(&commits_focus, window, |_, _, cx| cx.notify()),
-            cx.on_focus(&conversation_focus, window, |_, _, cx| cx.notify()),
-            cx.on_blur(&conversation_focus, window, |_, _, cx| cx.notify()),
+            cx.on_focus(&activity_focus, window, |_, _, cx| cx.notify()),
+            cx.on_blur(&activity_focus, window, |_, _, cx| cx.notify()),
+            cx.on_focus(&comments_focus, window, |_, _, cx| cx.notify()),
+            cx.on_blur(&comments_focus, window, |_, _, cx| cx.notify()),
             cx.observe(&diff, |this, _, cx| this.diff_changed(cx)),
             cx.subscribe(&diff, |this, _, event: &DiffEvent, cx| {
                 if let DiffEvent::SelectionChanged(Some(range)) = event {
@@ -184,14 +189,15 @@ impl Review {
             shown: None,
             show_rebased: false,
             revision_cache: RevisionCache::default(),
-            commits_focus,
             search: None,
             expanded_activity: HashSet::new(),
-            expanded_groups: HashSet::new(),
-            conversation_jump: None,
-            conversation_focus,
-            conversation_cursor: None,
-            conversation_rows: Vec::new(),
+            commits_focus,
+            activity: ListNav::new(activity_focus),
+            activity_placed: true,
+            comment_list: ListNav::new(comments_focus),
+            comment_list_follow: false,
+            show_resolved: false,
+            only_new: false,
             threads: Arc::default(),
             drafts: Arc::default(),
             notes: Arc::default(),
@@ -204,7 +210,6 @@ impl Review {
             hovered_line: None,
             files_focus,
             files_scroll: UniformListScrollHandle::new(),
-            conversation_scroll: ScrollHandle::new(),
             wrap,
             line_numbers: true,
             header_visible: true,
@@ -854,6 +859,8 @@ impl Review {
         cx: &mut Context<Self>,
     ) {
         self.thread_cursor = Some(thread_ix);
+        self.comment_list.cursor = Some(RowKey::Thread(thread_ix));
+        self.comment_list_follow = true;
         self.selected_file = Some(position.path().clone());
         self.diff.update(cx, |state, cx| {
             state.set_file_collapsed(position.path(), false, cx);
@@ -985,8 +992,8 @@ impl Review {
         if let Some((_, ix)) = first {
             self.jump_to_thread(ix, cx);
         }
-        self.conversation_jump = Some(0);
-        cx.emit(ReviewEvent::ShowConversation);
+        self.activity_placed = true;
+        cx.emit(ReviewEvent::ShowActivity);
         cx.notify();
     }
 

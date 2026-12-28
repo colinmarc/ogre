@@ -1,5 +1,6 @@
+mod activity;
+mod comment_list;
 mod comments;
-mod conversation;
 mod dock;
 mod files;
 mod header;
@@ -58,8 +59,9 @@ ogre_actions! {
     ToggleZen => "toggle_zen",
     ShowInbox => "show_inbox",
     ShowFiles => "show_files",
-    ShowConversation => "show_conversation",
+    ShowComments => "show_comments",
     ShowCommits => "show_commits",
+    ShowActivity => "show_activity",
     NextFile => "next_file",
     PreviousFile => "previous_file",
     NextChange => "next_change",
@@ -203,8 +205,9 @@ const DEFAULT_KEYS: &[(&str, &str)] = &[
     ("primary-\\", "toggle_zen"),
     ("primary-1", "show_inbox"),
     ("primary-2", "show_files"),
-    ("primary-3", "show_conversation"),
+    ("primary-3", "show_comments"),
     ("primary-4", "show_commits"),
+    ("primary-5", "show_activity"),
     ("primary-f", "find"),
     ("primary-r", "refresh"),
     ("primary-w", "close_review"),

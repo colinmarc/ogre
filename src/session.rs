@@ -400,7 +400,7 @@ impl Shown {
         self.has_line(at.side, at.on.as_ref())
     }
 
-    fn has_line(&self, side: Side, on: Option<&CommitRange>) -> bool {
+    pub fn has_line(&self, side: Side, on: Option<&CommitRange>) -> bool {
         let on = on.unwrap_or(&self.whole);
         on.commit(side) == self.range.commit(side)
     }

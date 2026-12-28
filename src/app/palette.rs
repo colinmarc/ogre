@@ -153,14 +153,19 @@ fn commands(has_review: bool) -> Vec<Entry> {
         ),
         command("Show files", ShowFiles, &["changed files", "tree"]),
         command(
-            "Show commits",
-            ShowCommits,
-            &["revisions", "force pushes", "history"],
+            "Show comments",
+            ShowComments,
+            &["threads", "notes", "conversation", "discussion"],
         ),
         command(
-            "Show conversation",
-            ShowConversation,
-            &["threads", "timeline", "activity"],
+            "Show activity",
+            ShowActivity,
+            &["timeline", "history", "pushes"],
+        ),
+        command(
+            "Show commits",
+            ShowCommits,
+            &["revisions", "force pushes", "merge"],
         ),
         command("Toggle sidebar", ToggleSidebar, &["panel", "hide"]),
         command(

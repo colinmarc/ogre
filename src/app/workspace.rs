@@ -1,6 +1,6 @@
 use gpui_kit::component::{
-    ActiveTheme as _, Disableable as _, IconName, Sizable as _, StyledExt as _, Theme, TitleBar,
-    WindowExt as _,
+    ActiveTheme as _, Disableable as _, Icon, IconName, Sizable as _, StyledExt as _, Theme,
+    TitleBar, WindowExt as _,
     button::{Button, ButtonVariants as _},
     diff::DiffInlineUnit,
     h_flex,
@@ -10,11 +10,12 @@ use gpui_kit::component::{
     v_flex,
 };
 use gpui_kit::{
-    AnyElement, AppContext as _, ClipboardItem, Context, Entity, FocusHandle, Focusable as _,
+    AnyElement, AppContext as _, ClipboardItem, Context, Entity, FocusHandle,
     InteractiveElement as _, IntoElement, ParentElement as _, Render, SharedString, Styled as _,
     Subscription, Task, Window, div, prelude::FluentBuilder as _,
 };
 
+use super::activity::List;
 use super::inbox_view::{InboxEvent, InboxView};
 use super::palette;
 use super::review::{Review, ReviewEvent};
@@ -30,10 +31,10 @@ fn set_appearance(appearance: crate::config::Appearance, cx: &mut gpui_kit::App)
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SidebarTab {
-    Inbox,
     Files,
-    Conversation,
+    Comments,
     Commits,
+    Activity,
 }
 
 pub struct Workspace {
@@ -122,7 +123,7 @@ impl Workspace {
             reviews: Vec::new(),
             current: None,
             sidebar_visible: true,
-            sidebar_tab: SidebarTab::Inbox,
+            sidebar_tab: SidebarTab::Files,
             zen: false,
             status: None,
             focus_handle,
@@ -166,11 +167,11 @@ impl Workspace {
             ReviewEvent::Title(title) if current => {
                 window.set_window_title(&format!("{title} — ogre"));
             }
-            ReviewEvent::ShowConversation if current => self.show_tab(SidebarTab::Conversation, cx),
+            ReviewEvent::ShowActivity if current => self.show_tab(SidebarTab::Activity, cx),
             ReviewEvent::CloseDialog if current => window.close_dialog(cx),
             ReviewEvent::Status(_)
             | ReviewEvent::Title(_)
-            | ReviewEvent::ShowConversation
+            | ReviewEvent::ShowActivity
             | ReviewEvent::CloseDialog => {}
             ReviewEvent::Notify(text) => window.push_notification(text.clone(), cx),
             ReviewEvent::Changed => cx.notify(),
@@ -256,30 +257,34 @@ impl Workspace {
         cx.notify();
     }
 
-    fn show_inbox(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.current.is_some() {
-            self.sidebar_visible = true;
-            self.sidebar_tab = SidebarTab::Inbox;
-        }
-        self.focus_inbox(window, cx);
-        cx.notify();
-    }
-
-    /// Moves the keyboard to the inbox: to its filter when the inbox is the
-    /// whole window, ready to search, and to the list when it is the sidebar.
+    /// Moves the keyboard to the inbox's filter, ready to search.
     fn focus_inbox(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.current.is_some() {
-            self.inbox.read(cx).focus_handle(cx).focus(window, cx);
-        } else {
-            self.inbox
-                .update(cx, |inbox, cx| inbox.focus_filter(window, cx));
-        }
+        self.inbox
+            .update(cx, |inbox, cx| inbox.focus_filter(window, cx));
     }
 
     fn show_tab(&mut self, tab: SidebarTab, cx: &mut Context<Self>) {
         self.sidebar_visible = true;
         self.sidebar_tab = tab;
         cx.notify();
+    }
+
+    /// Shows a tab and puts the keyboard in its list, for the arrow keys to
+    /// go straight to work.
+    fn open_tab(&mut self, tab: SidebarTab, window: &mut Window, cx: &mut Context<Self>) {
+        self.show_tab(tab, cx);
+        if let Some(review) = self.current_review() {
+            let review = review.read(cx);
+            let focus = match tab {
+                SidebarTab::Comments => Some(&review.nav(List::Comments).focus),
+                SidebarTab::Commits => Some(&review.commits_focus),
+                SidebarTab::Activity => Some(&review.nav(List::Activity).focus),
+                SidebarTab::Files => None,
+            };
+            if let Some(focus) = focus.cloned() {
+                focus.focus(window, cx);
+            }
+        }
     }
 
     fn toggle_sidebar(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -307,9 +312,11 @@ impl Workspace {
         }
     }
 
-    fn close_review(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    /// Leaves the pull request on screen for the inbox, which takes the
+    /// whole window. The pull request stays loaded, to come back to.
+    fn show_inbox(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.current = None;
-        self.sidebar_tab = SidebarTab::Inbox;
+        self.status = None;
         window.set_window_title("ogre");
         self.inbox
             .update(cx, |inbox, cx| inbox.set_current(None, cx));
@@ -336,7 +343,7 @@ impl Workspace {
             if self.zen {
                 self.toggle_zen(window, cx);
             } else {
-                self.close_review(window, cx);
+                self.show_inbox(window, cx);
             }
         }
     }
@@ -367,8 +374,8 @@ impl Workspace {
             self.with_review(cx, |review, cx| {
                 if review.commits_focus.is_focused(window) {
                     review.move_revision(direction, window, cx)
-                } else if review.conversation_focus.is_focused(window) {
-                    review.move_conversation(direction, window, cx)
+                } else if let Some(list) = review.focused_list(window) {
+                    review.move_list(list, direction, window, cx)
                 } else {
                     review.move_file(direction, cx)
                 }
@@ -381,8 +388,8 @@ impl Workspace {
             self.inbox.update(cx, |inbox, cx| inbox.open_selected(cx));
         } else {
             self.with_review(cx, |review, cx| {
-                if review.conversation_focus.is_focused(window) {
-                    review.confirm_conversation(window, cx)
+                if let Some(list) = review.focused_list(window) {
+                    review.confirm_list(list, window, cx)
                 } else {
                     review.focus_diff(window, cx)
                 }
@@ -431,23 +438,17 @@ impl Workspace {
 
     fn render_sidebar(&self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let review = self.current_review().cloned();
-        let unread = self.inbox.read(cx).unread_count();
         let has_review = review.is_some();
+        let open_threads = review.as_ref().map_or(0, |r| r.read(cx).open_threads());
         let tabs = [
             (
-                SidebarTab::Inbox,
-                "Inbox",
-                &ShowInbox as &dyn gpui_kit::Action,
-                true,
+                SidebarTab::Files,
+                "Files",
+                &ShowFiles as &dyn gpui_kit::Action,
             ),
-            (SidebarTab::Files, "Files", &ShowFiles, has_review),
-            (
-                SidebarTab::Conversation,
-                "Activity",
-                &ShowConversation,
-                has_review,
-            ),
-            (SidebarTab::Commits, "Commits", &ShowCommits, has_review),
+            (SidebarTab::Comments, "Comments", &ShowComments),
+            (SidebarTab::Commits, "Commits", &ShowCommits),
+            (SidebarTab::Activity, "Activity", &ShowActivity),
         ];
         v_flex()
             .size_full()
@@ -459,60 +460,48 @@ impl Workspace {
                 h_flex()
                     .h_10()
                     .flex_none()
-                    .px_3()
-                    .gap_1()
-                    .child(h_flex().flex_1().gap_0p5().children(tabs.into_iter().map(
-                        |(tab, label, action, enabled)| {
-                            let active = self.sidebar_tab == tab;
-                            let count = (tab == SidebarTab::Inbox && unread > 0).then_some(unread);
-                            Button::new(SharedString::from(format!("tab-{label}")))
-                                .ghost()
-                                .xsmall()
-                                .disabled(!enabled)
-                                .tooltip_with_action(label, action, Some(CONTEXT))
-                                .child(
-                                    h_flex()
-                                        .gap_1p5()
-                                        .text_xs()
-                                        .font_medium()
-                                        .text_color(if active {
-                                            cx.theme().foreground
-                                        } else {
-                                            cx.theme().muted_foreground
-                                        })
-                                        .child(label)
-                                        .when_some(count, |this, count| {
-                                            this.child(
-                                                div()
-                                                    .px_1()
-                                                    .rounded_full()
-                                                    .bg(cx.theme().primary.opacity(0.16))
-                                                    .text_color(cx.theme().primary)
-                                                    .child(format!("{count}")),
-                                            )
-                                        }),
-                                )
-                                .when(active, |this| this.bg(cx.theme().sidebar_accent))
-                                .on_click(cx.listener(move |this, _, _, cx| this.show_tab(tab, cx)))
-                        },
-                    )))
-                    .when(self.sidebar_tab == SidebarTab::Inbox, |this| {
-                        this.child(
-                            Button::new("sidebar-mark-read")
-                                .ghost()
-                                .xsmall()
-                                .icon(gpui_kit::assets::IconName::CheckCheck)
-                                .accessibility_label("Mark inbox as read")
-                                .tooltip_with_action(
-                                    "Mark inbox as read",
-                                    &MarkInboxRead,
-                                    Some(CONTEXT),
-                                )
-                                .on_click(cx.listener(|this, _, window, cx| {
-                                    this.mark_inbox_read(window, cx)
-                                })),
-                        )
-                    })
+                    .px_2()
+                    .gap_0p5()
+                    .child(
+                        h_flex()
+                            .flex_1()
+                            .min_w_0()
+                            .overflow_hidden()
+                            .gap_0p5()
+                            .children(tabs.into_iter().map(|(tab, label, action)| {
+                                let active = self.sidebar_tab == tab;
+                                let quiet_count = (tab == SidebarTab::Comments && open_threads > 0)
+                                    .then_some(open_threads);
+                                Button::new(SharedString::from(format!("tab-{label}")))
+                                    .ghost()
+                                    .xsmall()
+                                    .disabled(!has_review)
+                                    .tooltip_with_action(label, action, Some(CONTEXT))
+                                    .child(
+                                        h_flex()
+                                            .gap_1p5()
+                                            .text_xs()
+                                            .font_medium()
+                                            .text_color(if active {
+                                                cx.theme().foreground
+                                            } else {
+                                                cx.theme().muted_foreground
+                                            })
+                                            .child(label)
+                                            .when_some(quiet_count, |this, count| {
+                                                this.child(
+                                                    div()
+                                                        .text_color(cx.theme().muted_foreground)
+                                                        .child(format!("{count}")),
+                                                )
+                                            }),
+                                    )
+                                    .when(active, |this| this.bg(cx.theme().sidebar_accent))
+                                    .on_click(cx.listener(move |this, _, window, cx| {
+                                        this.open_tab(tab, window, cx)
+                                    }))
+                            })),
+                    )
                     .child(
                         Button::new("sidebar-refresh")
                             .ghost()
@@ -531,17 +520,58 @@ impl Workspace {
                         (SidebarTab::Files, Some(review)) => {
                             review.update(cx, |review, cx| review.render_files(window, cx))
                         }
-                        (SidebarTab::Conversation, Some(review)) => {
-                            review.update(cx, |review, cx| review.render_conversation(window, cx))
+                        (SidebarTab::Comments, Some(review)) => {
+                            review.update(cx, |review, cx| review.render_comment_list(window, cx))
                         }
                         (SidebarTab::Commits, Some(review)) => {
                             review.update(cx, |review, cx| review.render_commits(window, cx))
                         }
-                        _ => self
-                            .inbox
-                            .update(cx, |inbox, cx| inbox.render_list(true, window, cx)),
+                        (SidebarTab::Activity, Some(review)) => {
+                            review.update(cx, |review, cx| review.render_activity(window, cx))
+                        }
+                        (_, None) => div().into_any_element(),
                     }),
             )
+            .into_any_element()
+    }
+
+    /// The way from a pull request back to the inbox, which says how much
+    /// in it is unread.
+    fn render_inbox_button(&self, cx: &mut Context<Self>) -> AnyElement {
+        let unread = self.inbox.read(cx).unread_count();
+        let in_inbox = self.current.is_none();
+        Button::new("show-inbox")
+            .ghost()
+            .small()
+            .accessibility_label("Inbox")
+            .tooltip_with_action("Inbox", &ShowInbox, Some(CONTEXT))
+            .child(
+                h_flex()
+                    .gap_1()
+                    .text_xs()
+                    .font_medium()
+                    .child(
+                        Icon::new(gpui_kit::assets::IconName::Inbox)
+                            .small()
+                            .text_color(if in_inbox {
+                                cx.theme().foreground
+                            } else {
+                                cx.theme().muted_foreground
+                            }),
+                    )
+                    // Inside the inbox the list itself says what is unread.
+                    .when(unread > 0 && !in_inbox, |this| {
+                        this.child(
+                            div()
+                                .px_1()
+                                .rounded_full()
+                                .bg(cx.theme().primary.opacity(0.16))
+                                .text_color(cx.theme().primary)
+                                .child(format!("{unread}")),
+                        )
+                    }),
+            )
+            .on_click(cx.listener(|this, _, window, cx| this.show_inbox(window, cx)))
             .into_any_element()
     }
 
@@ -602,7 +632,7 @@ impl Workspace {
                         .child(
                             div().flex_1().min_h_0().child(
                                 self.inbox
-                                    .update(cx, |inbox, cx| inbox.render_list(false, window, cx)),
+                                    .update(cx, |inbox, cx| inbox.render_list(window, cx)),
                             ),
                         ),
                 )
@@ -673,18 +703,19 @@ impl Render for Workspace {
             .on_action(
                 cx.listener(|this, _: &ShowFiles, _, cx| this.show_tab(SidebarTab::Files, cx)),
             )
-            .on_action(cx.listener(|this, _: &ShowConversation, _, cx| {
-                this.show_tab(SidebarTab::Conversation, cx)
+            .on_action(cx.listener(|this, _: &ShowComments, window, cx| {
+                this.open_tab(SidebarTab::Comments, window, cx)
             }))
-            .on_action(
-                cx.listener(|this, _: &ShowCommits, _, cx| this.show_tab(SidebarTab::Commits, cx)),
-            )
+            .on_action(cx.listener(|this, _: &ShowCommits, window, cx| {
+                this.open_tab(SidebarTab::Commits, window, cx)
+            }))
+            .on_action(cx.listener(|this, _: &ShowActivity, window, cx| {
+                this.open_tab(SidebarTab::Activity, window, cx)
+            }))
             .on_action(cx.listener(|this, _: &Refresh, _, cx| this.refresh(cx)))
             .on_action(cx.listener(|this, _: &Escape, window, cx| this.escape(window, cx)))
             .on_action(cx.listener(|this, _: &IgnorePull, window, cx| {
-                if this.sidebar_tab == SidebarTab::Inbox
-                    || this.inbox.read(cx).has_focus(window, cx)
-                {
+                if this.current.is_none() || this.inbox.read(cx).has_focus(window, cx) {
                     this.inbox
                         .update(cx, |inbox, cx| inbox.toggle_selected_ignored(cx))
                 }
@@ -695,7 +726,7 @@ impl Render for Workspace {
             }))
             .on_action(cx.listener(|this, _: &CloseReview, window, cx| {
                 if this.current.is_some() {
-                    this.close_review(window, cx);
+                    this.show_inbox(window, cx);
                 }
             }))
             .on_action(cx.listener(|this, _: &OpenConfig, window, cx| this.open_config(window, cx)))
@@ -728,8 +759,8 @@ impl Render for Workspace {
             PreviousFile => |r, _, cx| r.move_file(-1, cx),
             NextChange => |r, _, cx| r.next_change(cx),
             PreviousChange => |r, _, cx| r.previous_change(cx),
-            NextThread => |r, _, cx| r.move_thread(1, cx),
-            PreviousThread => |r, _, cx| r.move_thread(-1, cx),
+            NextThread => |r, window, cx| r.step_comment(1, window, cx),
+            PreviousThread => |r, window, cx| r.step_comment(-1, window, cx),
             ToggleViewed => |r, _, cx| r.toggle_viewed(cx),
             CommentOnSelection => |r, window, cx| r.comment_on_selection(window, cx),
             SplitMode => |r, _, cx| r.set_split(true, cx),
@@ -812,6 +843,7 @@ impl Render for Workspace {
                                     this.toggle_sidebar(window, cx)
                                 })),
                         )
+                        .left(self.render_inbox_button(cx))
                         .left(
                             div()
                                 .text_xs()

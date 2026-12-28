@@ -93,8 +93,8 @@ as usual in the shell: `$D click label:"Mark all read"`.
 - **Prefer the keyboard.** Every action is bound in `DEFAULT_KEYS` in
   `src/app/mod.rs`, and `cmd-k` opens the command palette, which lists them
   all: `key cmd-k`, `type <a few letters>`, `key enter`. In the inbox, `down`,
-  `up` and `enter` move and open; `cmd-1`…`cmd-4` switch between inbox, files,
-  conversation and commits; `cmd-w` closes a review. Single-letter keys (`n`,
+  `up` and `enter` move and open; `cmd-1`…`cmd-5` switch between inbox, files,
+  comments, commits and activity; `cmd-w` closes a review. Single-letter keys (`n`,
   `j`, `v`, `c`, …) only fire when no text input has focus.
 - **Selectors only find controls**: buttons, inputs, checkboxes and the like.
   Run `find` to see what is there. Inbox rows, file-tree rows, palette entries

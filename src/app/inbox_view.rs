@@ -408,7 +408,6 @@ impl InboxView {
         ix: usize,
         row: &Row,
         focused: bool,
-        compact: bool,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         match row {
@@ -487,16 +486,12 @@ impl InboxView {
                                     .text_xs()
                                     .text_color(muted)
                                     .min_w_0()
-                                    .child(div().truncate().min_w_0().child(if compact {
-                                        format!("{}#{}", pull.reference.repo, pull.reference.number)
-                                    } else {
-                                        format!(
-                                            "{}/{}#{}",
-                                            pull.reference.owner,
-                                            pull.reference.repo,
-                                            pull.reference.number
-                                        )
-                                    }))
+                                    .child(div().truncate().min_w_0().child(format!(
+                                        "{}/{}#{}",
+                                        pull.reference.owner,
+                                        pull.reference.repo,
+                                        pull.reference.number
+                                    )))
                                     .child(
                                         div().flex_none().text_color(muted.opacity(0.5)).child("·"),
                                     )
@@ -594,12 +589,7 @@ impl InboxView {
         }
     }
 
-    pub fn render_list(
-        &self,
-        compact: bool,
-        window: &Window,
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
+    pub fn render_list(&self, window: &Window, cx: &mut Context<Self>) -> AnyElement {
         let rows = self.rows.clone();
         let focused = self.has_focus(window, cx) && window.last_input_was_keyboard();
         let filtering = !self.filter.read(cx).value().trim().is_empty();
@@ -672,7 +662,7 @@ impl InboxView {
                         };
                         entity.update(cx, |this, cx| {
                             range
-                                .map(|ix| this.render_row(ix, &rows[ix], focused, compact, cx))
+                                .map(|ix| this.render_row(ix, &rows[ix], focused, cx))
                                 .collect()
                         })
                     })
@@ -687,13 +677,8 @@ impl InboxView {
         // selection, and enter opens it.
         let filter = div()
             .flex_none()
-            .map(|this| {
-                if compact {
-                    this.px_3().pb_2()
-                } else {
-                    this.px_4().py_2()
-                }
-            })
+            .px_4()
+            .py_2()
             .capture_action(cx.listener(|this, _: &MoveUp, _, cx| {
                 cx.stop_propagation();
                 this.move_selection(-1, cx);
@@ -705,7 +690,6 @@ impl InboxView {
             .child(
                 Input::new(&self.filter)
                     .id("inbox-filter")
-                    .when(compact, |this| this.small())
                     .cleanable(true)
                     .prefix(Icon::new(IconName::Search).small()),
             );
@@ -732,6 +716,6 @@ impl InboxView {
 
 impl Render for InboxView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        self.render_list(false, window, cx)
+        self.render_list(window, cx)
     }
 }

@@ -226,6 +226,9 @@ pub struct Comment {
     pub created_at: Timestamp,
     pub url: String,
     pub diff_hunk: Option<String>,
+    /// The review a comment on the diff was sent with.
+    #[serde(default)]
+    pub review_id: Option<u64>,
     /// The reactions people have left, in GitHub's order. None has a count
     /// of zero.
     #[serde(default)]
