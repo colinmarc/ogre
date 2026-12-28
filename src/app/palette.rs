@@ -60,7 +60,7 @@ fn commands(has_review: bool) -> Vec<Entry> {
                 DiscardReview,
                 &["abandon", "delete drafts", "clear comments"],
             ),
-            command("Find in diff", Find, &["search", "grep"]),
+            command("Find in diff and comments", Find, &["search", "grep"]),
             command(
                 "Comment on selected lines",
                 CommentOnSelection,

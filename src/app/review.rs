@@ -20,7 +20,7 @@ use gpui_kit::{
 };
 
 use super::activity::{ListNav, RowKey};
-use super::comments::{AnnotationModel, CommentEditor, EditorTarget};
+use super::comments::{AnnotationModel, CommentBodies, CommentEditor, EditorTarget};
 use super::lsp_view::LspView;
 use super::peek::{Peek, PeekStack};
 use super::revisions::{RevisionCache, ShownRevision};
@@ -77,6 +77,7 @@ pub struct Review {
     pub(super) notes: Arc<Vec<Note>>,
     pub(super) viewed: ViewedFiles,
     pub(super) editor: Option<CommentEditor>,
+    pub(super) comment_bodies: CommentBodies,
     pub(super) busy_threads: Arc<std::collections::HashSet<String>>,
     /// Reactions on their way to GitHub, by comment.
     pub(super) busy_reactions: HashSet<(String, Reaction)>,
@@ -203,6 +204,7 @@ impl Review {
             notes: Arc::default(),
             viewed: ViewedFiles::default(),
             editor: None,
+            comment_bodies: CommentBodies::default(),
             busy_threads: Arc::default(),
             busy_reactions: HashSet::new(),
             posting_drafts: Arc::default(),
@@ -458,6 +460,7 @@ impl Review {
             return;
         }
         self.threads = Arc::new(loaded.pull.threads.clone());
+        self.search_is_stale();
         self.drafts = Arc::new(loaded.drafts.clone());
         self.notes = Arc::new(loaded.notes.clone());
         self.viewed = ViewedFiles::new(&loaded.viewed);
@@ -525,6 +528,7 @@ impl Review {
                     .map(|file| file.path.clone())
                     .collect();
                 let shown = self.with_language_overrides(&files);
+                self.search_is_stale();
                 self.base_files = files;
                 let files = shown;
                 self.diff.update(cx, |state, cx| {
@@ -1189,6 +1193,8 @@ impl Review {
                 .child("No changes")
                 .into_any_element();
         }
+        let (comments, changed) = self.sync_comments(cx);
+        self.search_shown_again(changed, cx);
         let model = AnnotationModel::build(self, cx);
         let previews = self.markdown_preview_texts(cx);
         let mut annotations: Vec<_> = previews
@@ -1200,7 +1206,7 @@ impl Review {
                 )
             })
             .collect();
-        annotations.extend(model.annotations());
+        annotations.extend(comments);
         let full_context = self.full_context;
         let this = cx.entity().downgrade();
         let hover_model = this.clone();
@@ -1332,8 +1338,9 @@ impl Render for Review {
             .flatten();
         let peek = self.render_peek(window, cx);
         let banner = self.render_revision_banner(cx);
-        let search = self.render_search_bar(cx);
+        // The diff first: drawing it brings the search up to date.
         let diff = self.render_diff(cx);
+        let search = self.render_search_bar(cx);
         let hover = self.render_hover(cx);
         v_flex()
             .size_full()

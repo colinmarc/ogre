@@ -9,7 +9,7 @@ use gpui_kit::component::{
     h_flex,
     input::{Escape as InputEscape, InputEvent, Textarea, TextareaState},
     kbd::Kbd,
-    text::TextView,
+    text::{TextView, TextViewState},
     v_flex,
 };
 use gpui_kit::{
@@ -174,12 +174,193 @@ impl CommentEditor {
     }
 }
 
+/// A thread, pending comment, note or editor among the lines of the diff on
+/// screen, with the Markdown drawn in it.
+pub(super) struct ShownComment<'a> {
+    pub annotation: DiffAnnotation,
+    /// Each body's text under the key of its view in [`CommentBodies`], in
+    /// the order they are drawn.
+    pub bodies: Vec<(String, &'a str)>,
+}
+
+/// Everything drawn among the lines of the diff `shown`, in no particular
+/// order. A comment open in the editor has no body of its own to show.
+pub(super) fn shown_comments<'a>(
+    shown: Option<&Shown>,
+    threads: &'a [Thread],
+    drafts: &'a [DraftComment],
+    notes: &'a [Note],
+    editing: Option<&EditorTarget>,
+) -> Vec<ShownComment<'a>> {
+    let mut comments = Vec::new();
+    let Some(shown) = shown else {
+        return comments;
+    };
+    let draft_body = |draft: &'a DraftComment| {
+        let editing =
+            matches!(editing, Some(EditorTarget::EditDraft { draft_id }) if *draft_id == draft.id);
+        (!editing).then(|| (format!("draft-{}", draft.id), draft.body.as_str()))
+    };
+    for thread in threads {
+        let id = SharedString::from(thread.node_id.clone());
+        let annotation = match shown.thread_line(thread) {
+            Some(line) => DiffAnnotation::line(
+                id,
+                DiffLinePosition::new(thread.path.clone(), diff_side(thread.side), line as usize),
+            ),
+            None if shown.partial => continue,
+            None => DiffAnnotation::file(id, thread.path.clone()),
+        };
+        let reply = drafts
+            .iter()
+            .find(|d| d.reply_to.as_deref() == Some(thread.node_id.as_str()));
+        let bodies = thread
+            .comments
+            .iter()
+            .map(|comment| (comment.node_id.clone(), comment.body.as_str()))
+            .chain(reply.and_then(draft_body))
+            .collect();
+        comments.push(ShownComment { annotation, bodies });
+    }
+    for draft in drafts {
+        if draft.reply_to.is_some() || !shown.has_draft(draft) {
+            continue;
+        }
+        comments.push(ShownComment {
+            annotation: DiffAnnotation::line(
+                SharedString::from(format!("draft-{}", draft.id)),
+                DiffLinePosition::new(
+                    draft.path.clone(),
+                    diff_side(draft.side),
+                    draft.line as usize,
+                ),
+            ),
+            bodies: draft_body(draft).into_iter().collect(),
+        });
+    }
+    for note in notes {
+        let at = &note.at;
+        if !shown.has_note(at) {
+            continue;
+        }
+        let editing =
+            matches!(editing, Some(EditorTarget::EditNote { note_id }) if *note_id == note.id);
+        comments.push(ShownComment {
+            annotation: DiffAnnotation::line(
+                SharedString::from(format!("note-{}", note.id)),
+                DiffLinePosition::new(at.path.clone(), diff_side(at.side), at.line as usize),
+            ),
+            bodies: (!editing)
+                .then(|| (format!("note-{}", note.id), note.body.as_str()))
+                .into_iter()
+                .collect(),
+        });
+    }
+    if let Some(EditorTarget::New {
+        path, side, line, ..
+    }) = editing
+    {
+        comments.push(ShownComment {
+            annotation: DiffAnnotation::line(
+                EDITOR_ID,
+                DiffLinePosition::new(path.clone(), diff_side(*side), *line as usize),
+            ),
+            bodies: Vec::new(),
+        });
+    }
+    comments
+}
+
+/// The Markdown views of the comments shown in the diff, kept by the review
+/// and not by the elements that draw them, so that search can read their
+/// text, mark what it finds and scroll to it.
+#[derive(Default)]
+pub struct CommentBodies {
+    views: Arc<HashMap<String, Entity<TextViewState>>>,
+    bodies: HashMap<String, Body>,
+}
+
+struct Body {
+    text: String,
+    _subscription: Subscription,
+}
+
+impl CommentBodies {
+    pub(super) fn view(&self, key: &str) -> Option<&Entity<TextViewState>> {
+        self.views.get(key)
+    }
+}
+
+impl Review {
+    /// Brings the Markdown views in line with the comments the diff shows,
+    /// and returns what to draw them in, and whether any comment came, went
+    /// or changed.
+    pub(super) fn sync_comments(&mut self, cx: &mut Context<Self>) -> (Vec<DiffAnnotation>, bool) {
+        let (threads, drafts, notes) = (
+            self.threads.clone(),
+            self.drafts.clone(),
+            self.notes.clone(),
+        );
+        let shown = self.shown_commits();
+        let comments = shown_comments(
+            shown.as_ref(),
+            &threads,
+            &drafts,
+            &notes,
+            self.editor.as_ref().map(|editor| &editor.target),
+        );
+        let mut changed = false;
+        let mut kept = HashSet::new();
+        for (key, text) in comments.iter().flat_map(|comment| &comment.bodies) {
+            kept.insert(key.as_str());
+            match self.comment_bodies.bodies.get_mut(key) {
+                Some(body) if body.text == *text => {}
+                Some(body) => {
+                    body.text = text.to_string();
+                    if let Some(view) = self.comment_bodies.views.get(key) {
+                        view.update(cx, |view, cx| view.set_text(text, cx));
+                    }
+                    changed = true;
+                }
+                None => {
+                    let view = cx.new(|cx| TextViewState::markdown(text, cx));
+                    let subscription =
+                        cx.observe(&view, |this, view, cx| this.comment_body_changed(&view, cx));
+                    Arc::make_mut(&mut self.comment_bodies.views).insert(key.clone(), view);
+                    self.comment_bodies.bodies.insert(
+                        key.clone(),
+                        Body {
+                            text: text.to_string(),
+                            _subscription: subscription,
+                        },
+                    );
+                    changed = true;
+                }
+            }
+        }
+        if kept.len() < self.comment_bodies.bodies.len() {
+            self.comment_bodies
+                .bodies
+                .retain(|key, _| kept.contains(key.as_str()));
+            Arc::make_mut(&mut self.comment_bodies.views)
+                .retain(|key, _| kept.contains(key.as_str()));
+            changed = true;
+        }
+        let annotations = comments
+            .into_iter()
+            .map(|comment| comment.annotation)
+            .collect();
+        (annotations, changed)
+    }
+}
+
 pub struct AnnotationModel {
     review: WeakEntity<Review>,
     threads: Arc<Vec<Thread>>,
     thread_index: HashMap<String, usize>,
     drafts: Arc<Vec<DraftComment>>,
     notes: Arc<Vec<Note>>,
+    bodies: Arc<HashMap<String, Entity<TextViewState>>>,
     editor: Option<(Entity<TextareaState>, EditorTarget)>,
     viewer: String,
     viewer_avatar: Option<String>,
@@ -187,7 +368,6 @@ pub struct AnnotationModel {
     busy: Arc<HashSet<String>>,
     posting: Arc<HashSet<i64>>,
     submitting: bool,
-    shown: Option<Shown>,
 }
 
 const EDITOR_ID: &str = "comment-editor";
@@ -206,6 +386,7 @@ impl AnnotationModel {
             thread_index,
             drafts: review.drafts.clone(),
             notes: review.notes.clone(),
+            bodies: review.comment_bodies.views.clone(),
             editor: review
                 .editor
                 .as_ref()
@@ -226,66 +407,7 @@ impl AnnotationModel {
             busy: review.busy_threads.clone(),
             posting: review.posting_drafts.clone(),
             submitting: review.submitting,
-            shown: review.shown_commits(),
         })
-    }
-
-    pub fn annotations(&self) -> Vec<DiffAnnotation> {
-        let mut annotations = Vec::new();
-        let Some(shown) = &self.shown else {
-            return annotations;
-        };
-        for thread in self.threads.iter() {
-            let id = SharedString::from(thread.node_id.clone());
-            match shown.thread_line(thread) {
-                Some(line) => annotations.push(DiffAnnotation::line(
-                    id,
-                    DiffLinePosition::new(
-                        thread.path.clone(),
-                        diff_side(thread.side),
-                        line as usize,
-                    ),
-                )),
-                None if shown.partial => {}
-                None => annotations.push(DiffAnnotation::file(id, thread.path.clone())),
-            }
-        }
-        for draft in self.drafts.iter() {
-            if draft.reply_to.is_some() || !shown.has_draft(draft) {
-                continue;
-            }
-            annotations.push(DiffAnnotation::line(
-                SharedString::from(format!("draft-{}", draft.id)),
-                DiffLinePosition::new(
-                    draft.path.clone(),
-                    diff_side(draft.side),
-                    draft.line as usize,
-                ),
-            ));
-        }
-        for note in self.notes.iter() {
-            let at = &note.at;
-            if !shown.has_note(at) {
-                continue;
-            }
-            annotations.push(DiffAnnotation::line(
-                SharedString::from(format!("note-{}", note.id)),
-                DiffLinePosition::new(at.path.clone(), diff_side(at.side), at.line as usize),
-            ));
-        }
-        if let Some((
-            _,
-            EditorTarget::New {
-                path, side, line, ..
-            },
-        )) = &self.editor
-        {
-            annotations.push(DiffAnnotation::line(
-                EDITOR_ID,
-                DiffLinePosition::new(path.clone(), diff_side(*side), *line as usize),
-            ));
-        }
-        annotations
     }
 
     pub fn render(
@@ -390,6 +512,15 @@ impl AnnotationModel {
                     .child(content),
             )
             .into_any_element()
+    }
+
+    /// The Markdown of the comment, pending comment or note under `key`.
+    fn body(&self, key: &str, text: &str) -> TextView {
+        match self.bodies.get(key) {
+            Some(view) => TextView::new(view),
+            None => TextView::markdown(SharedString::from(format!("md-{key}")), text.to_string()),
+        }
+        .selectable(true)
     }
 
     fn is_new(&self, at: Timestamp, author: &str) -> bool {
@@ -577,15 +708,7 @@ impl AnnotationModel {
                                 ))
                             }),
                     )
-                    .child(
-                        div().text_sm().child(
-                            TextView::markdown(
-                                SharedString::from(format!("md-{id}")),
-                                body.to_string(),
-                            )
-                            .selectable(true),
-                        ),
-                    )
+                    .child(div().text_sm().child(self.body(id, body)))
                     .children(posted.and_then(|comment| reaction_pills(&self.review, comment, cx))),
             )
             .into_any_element()
@@ -780,13 +903,7 @@ impl AnnotationModel {
                         div()
                             .text_sm()
                             .text_color(cx.theme().foreground.opacity(0.7))
-                            .child(
-                                TextView::markdown(
-                                    SharedString::from(format!("md-note-{note_id}")),
-                                    note.body.clone(),
-                                )
-                                .selectable(true),
-                            ),
+                            .child(self.body(&format!("note-{note_id}"), &note.body)),
                     ),
             )
             .into_any_element()
