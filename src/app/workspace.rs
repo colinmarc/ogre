@@ -363,10 +363,10 @@ impl Workspace {
     }
 
     fn refresh(&mut self, cx: &mut Context<Self>) {
-        match self.current_review().cloned() {
-            Some(review) => review.update(cx, |review, cx| review.refresh(cx)),
-            None => self.inbox.update(cx, |inbox, cx| inbox.refresh(cx)),
+        if let Some(review) = self.current_review().cloned() {
+            review.update(cx, |review, cx| review.refresh(cx));
         }
+        self.inbox.update(cx, |inbox, cx| inbox.refresh(cx));
     }
 
     pub fn open_palette(&mut self, window: &mut Window, cx: &mut Context<Self>) {
