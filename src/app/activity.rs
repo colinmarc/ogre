@@ -1251,30 +1251,6 @@ fn diff_icon(cx: &App) -> AnyElement {
         .into_any_element()
 }
 
-pub(super) fn section_header(
-    title: &'static str,
-    detail: String,
-    cx: &Context<Review>,
-) -> AnyElement {
-    h_flex()
-        .h_9()
-        .items_end()
-        .pb_1p5()
-        .px_3()
-        .gap_2()
-        .flex_none()
-        .text_xs()
-        .font_medium()
-        .text_color(cx.theme().muted_foreground)
-        .child(div().text_color(cx.theme().foreground).child(title))
-        .child(
-            div()
-                .text_color(cx.theme().muted_foreground.opacity(0.7))
-                .child(detail),
-        )
-        .into_any_element()
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;

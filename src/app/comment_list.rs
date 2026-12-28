@@ -11,9 +11,7 @@ use gpui_kit::{
 };
 use jiff::Timestamp;
 
-use super::activity::{
-    List, RowKey, empty_message, event_icon, jump_icon, plain, row, section_header,
-};
+use super::activity::{List, RowKey, empty_message, event_icon, jump_icon, plain};
 use super::comments::avatar;
 use super::review::{Review, ReviewEvent};
 use crate::format::{count, preview, relative, split_path};
@@ -279,8 +277,7 @@ impl Review {
             }
         }
         if !general.is_empty() {
-            let detail = format!("{}", general.len());
-            rows.push(plain(section_header("Conversation", detail, cx)));
+            rows.push(plain(conversation_header(general.len(), cx)));
         }
         for item in general {
             rows.push(match item {
@@ -529,44 +526,68 @@ impl Review {
     }
 }
 
-/// The heading over what is written on one file.
+/// The heading over what is written on one file. A band and not a row: there
+/// is nothing to click, so it takes no hover and no pointer.
 fn file_header(path: &str, entries: usize, cx: &Context<Review>) -> AnyElement {
     let (directory, name) = split_path(path);
-    row(
-        SharedString::from(format!("comments-file-{path}")),
-        false,
-        false,
-        cx,
-    )
-    .cursor_default()
-    .pt_3()
-    .pb_1p5()
-    .gap_1p5()
-    .items_center()
-    .text_xs()
-    .font_family(cx.theme().mono_font_family.clone())
-    .child(
-        div()
-            .flex_none()
-            .font_medium()
-            .text_color(cx.theme().foreground)
-            .child(name.to_string()),
-    )
-    .child(
-        div()
-            .flex_1()
-            .min_w_0()
-            .truncate()
-            .text_color(cx.theme().muted_foreground.opacity(0.7))
-            .child(directory.to_string()),
-    )
-    .child(
-        div()
-            .flex_none()
-            .text_color(cx.theme().muted_foreground.opacity(0.7))
-            .child(count(entries, "comment")),
-    )
-    .into_any_element()
+    let faint = cx.theme().muted_foreground.opacity(0.7);
+    group_header(cx)
+        .font_family(cx.theme().mono_font_family.clone())
+        .child(
+            div()
+                .flex_none()
+                .font_medium()
+                .text_color(cx.theme().foreground)
+                .child(name.to_string()),
+        )
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .truncate()
+                .text_color(faint)
+                .child(directory.to_string()),
+        )
+        .child(
+            div()
+                .flex_none()
+                .text_color(faint)
+                .child(count(entries, "comment")),
+        )
+        .into_any_element()
+}
+
+/// The heading over the comments that are on no file.
+fn conversation_header(entries: usize, cx: &Context<Review>) -> AnyElement {
+    group_header(cx)
+        .child(
+            div()
+                .flex_1()
+                .font_medium()
+                .text_color(cx.theme().foreground)
+                .child("Conversation"),
+        )
+        .child(
+            div()
+                .flex_none()
+                .text_color(cx.theme().muted_foreground.opacity(0.7))
+                .child(count(entries, "comment")),
+        )
+        .into_any_element()
+}
+
+/// The tinted band that sets one group of comments off from the last.
+fn group_header(cx: &Context<Review>) -> gpui_kit::Div {
+    h_flex()
+        .w_full()
+        .flex_none()
+        .h_7()
+        .px_3()
+        .gap_1p5()
+        .text_xs()
+        .bg(cx.theme().foreground.opacity(0.06))
+        .border_b_1()
+        .border_color(cx.theme().sidebar_border)
 }
 
 #[cfg(test)]
