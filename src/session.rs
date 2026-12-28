@@ -194,6 +194,10 @@ pub enum Visiting {
     Start,
     /// It is being refreshed during the visit that began with this state.
     Continue(Visit),
+    /// It is being kept current during that visit, without the user asking.
+    /// The visit moves on only while the head is still `head_sha`, the one
+    /// on screen: a new head has not been seen until it is shown.
+    Watch { visit: Visit, head_sha: String },
     /// It is only being read, as by the command line: nothing is recorded,
     /// and what is new is measured from the last time it was opened.
     Peek,
@@ -234,6 +238,15 @@ fn resolve_visit(
         Visiting::Start => store.record_visit(reference, head_sha),
         Visiting::Continue(visit) => {
             store.touch_visit(reference, head_sha)?;
+            Ok(visit)
+        }
+        Visiting::Watch {
+            visit,
+            head_sha: shown,
+        } => {
+            if shown == head_sha {
+                store.touch_visit(reference, head_sha)?;
+            }
             Ok(visit)
         }
         Visiting::Peek => Ok(match store.last_visit(reference)? {
@@ -1437,6 +1450,14 @@ mod tests {
         let started = resolve_visit(&store, &pull, "one", Visiting::Start)?;
         assert!(started.previous_opened_at.is_none());
         let baseline = crate::testing::visit(Some(100), Some("zero"));
+        // Watching records nothing once the head has moved.
+        let watching = Visiting::Watch {
+            visit: baseline.clone(),
+            head_sha: "one".into(),
+        };
+        resolve_visit(&store, &pull, "two", watching)?;
+        let (_, head) = store.last_visit(&pull)?.unwrap();
+        assert_eq!(head.as_deref(), Some("one"));
         let continued = resolve_visit(&store, &pull, "two", Visiting::Continue(baseline))?;
         assert_eq!(continued.previous_opened_at, Some(at(100)));
         assert_eq!(continued.previous_head_sha.as_deref(), Some("zero"));

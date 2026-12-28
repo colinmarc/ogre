@@ -24,6 +24,8 @@ use crate::store::Store;
 pub enum InboxEvent {
     Open(PullRef),
     Notify(String),
+    /// The list was fetched again.
+    Refreshed,
 }
 
 #[derive(Clone)]
@@ -58,7 +60,6 @@ pub struct InboxView {
     error: Option<String>,
     focus_handle: FocusHandle,
     scroll: UniformListScrollHandle,
-    revision: usize,
     _task: Task<()>,
     _subscription: Subscription,
 }
@@ -103,7 +104,6 @@ impl InboxView {
             error: None,
             focus_handle: cx.focus_handle().tab_stop(true),
             scroll: UniformListScrollHandle::new(),
-            revision: 0,
             _task: Task::ready(()),
             _subscription: subscription,
         };
@@ -117,9 +117,12 @@ impl InboxView {
         cx.notify();
     }
 
+    /// Fetches the list again, unless that is already under way. What is
+    /// listed stays up until the new list arrives, and if it doesn't.
     pub fn refresh(&mut self, cx: &mut Context<Self>) {
-        self.revision += 1;
-        let revision = self.revision;
+        if self.loading {
+            return;
+        }
         self.loading = true;
         self.error = None;
         let client = self.client.clone();
@@ -130,16 +133,17 @@ impl InboxView {
                 .background_spawn(async move { inbox::fetch(&client, &store, repo.as_deref()) })
                 .await;
             let _ = this.update(cx, |this, cx| {
-                if this.revision != revision {
-                    return;
-                }
                 this.loading = false;
                 match result {
                     Ok(sections) => {
                         this.sections = sections;
                         this.rebuild_rows(cx);
+                        cx.emit(InboxEvent::Refreshed);
                     }
-                    Err(error) => this.error = Some(format!("{error:#}")),
+                    Err(error) => {
+                        log::warn!("fetching the inbox failed: {error:#}");
+                        this.error = Some(format!("{error:#}"));
+                    }
                 }
                 cx.notify();
             });

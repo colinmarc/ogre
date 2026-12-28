@@ -12,7 +12,7 @@ use gpui_kit::component::{
 use gpui_kit::{
     AnyElement, AppContext as _, ClipboardItem, Context, Entity, FocusHandle, Focusable as _,
     InteractiveElement as _, IntoElement, ParentElement as _, Render, SharedString, Styled as _,
-    Subscription, Window, div, prelude::FluentBuilder as _,
+    Subscription, Task, Window, div, prelude::FluentBuilder as _,
 };
 
 use super::inbox_view::{InboxEvent, InboxView};
@@ -49,9 +49,14 @@ pub struct Workspace {
     status: Option<String>,
     focus_handle: FocusHandle,
     _subscriptions: Vec<Subscription>,
+    _refresh: Task<()>,
 }
 
 const MAX_CACHED_REVIEWS: usize = 6;
+
+/// How often the inbox, and with it the review on screen, is fetched again
+/// without being asked.
+const REFRESH_INTERVAL: std::time::Duration = std::time::Duration::from_secs(60);
 
 struct OpenReview {
     reference: PullRef,
@@ -89,6 +94,7 @@ impl Workspace {
                 |this, _, event: &InboxEvent, window, cx| match event {
                     InboxEvent::Open(reference) => this.open_pull(reference.clone(), window, cx),
                     InboxEvent::Notify(text) => window.push_notification(text.clone(), cx),
+                    InboxEvent::Refreshed => this.inbox_refreshed(window, cx),
                 },
             ),
             cx.observe_window_appearance(window, |_, window, cx| {
@@ -97,6 +103,17 @@ impl Workspace {
                 }
             }),
         ];
+        let refresh = cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor().timer(REFRESH_INTERVAL).await;
+                let refreshed = this.update(cx, |this, cx| {
+                    this.inbox.update(cx, |inbox, cx| inbox.refresh(cx));
+                });
+                if refreshed.is_err() {
+                    break;
+                }
+            }
+        });
         let focus_handle = cx.focus_handle();
         let mut this = Self {
             client,
@@ -110,6 +127,7 @@ impl Workspace {
             status: None,
             focus_handle,
             _subscriptions: subscriptions,
+            _refresh: refresh,
         };
         match initial {
             Some(reference) => this.open_pull(reference, window, cx),
@@ -156,6 +174,23 @@ impl Workspace {
             | ReviewEvent::CloseDialog => {}
             ReviewEvent::Notify(text) => window.push_notification(text.clone(), cx),
             ReviewEvent::Changed => cx.notify(),
+        }
+    }
+
+    /// Brings the review on screen up to date along with the inbox. Only
+    /// while the window is in front: loading a review marks what it shows as
+    /// seen, which nobody has if they are elsewhere.
+    fn inbox_refreshed(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !window.is_window_active() {
+            return;
+        }
+        let Some(review) = self.current_review().cloned() else {
+            return;
+        };
+        if review.update(cx, |review, cx| review.refresh_quietly(cx)) {
+            let reference = review.read(cx).reference().clone();
+            self.inbox
+                .update(cx, |inbox, cx| inbox.mark_read(&reference, cx));
         }
     }
 
@@ -276,10 +311,8 @@ impl Workspace {
         self.current = None;
         self.sidebar_tab = SidebarTab::Inbox;
         window.set_window_title("ogre");
-        self.inbox.update(cx, |inbox, cx| {
-            inbox.set_current(None, cx);
-            inbox.refresh(cx);
-        });
+        self.inbox
+            .update(cx, |inbox, cx| inbox.set_current(None, cx));
         self.focus_inbox(window, cx);
         cx.notify();
     }

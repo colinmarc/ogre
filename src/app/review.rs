@@ -93,6 +93,8 @@ pub struct Review {
     /// Definitions and references opened beneath the diff.
     pub(super) peeks: PeekStack<Peek>,
     pub(super) generation: usize,
+    /// A quiet refresh found a head other than the one on screen.
+    head_moved: bool,
     pub(super) submitting: bool,
     pub(super) submit_dialog: Option<Entity<super::submit::SubmitDialog>>,
     pub(super) submit_subscription: Option<Subscription>,
@@ -211,6 +213,7 @@ impl Review {
             lsp: LspView::default(),
             peeks: PeekStack::default(),
             generation: 0,
+            head_moved: false,
             submitting: false,
             submit_dialog: None,
             submit_subscription: None,
@@ -325,8 +328,8 @@ impl Review {
     }
 
     /// Runs `work` off the main thread and hands its result to `done`, unless
-    /// the pull request was reloaded in the meantime: results computed from
-    /// an earlier load are dropped.
+    /// the pull request's head moved in the meantime: results computed for
+    /// an earlier head are dropped.
     pub(super) fn load_in_background<T: Send + 'static>(
         &mut self,
         cx: &mut Context<Self>,
@@ -358,29 +361,66 @@ impl Review {
         })
     }
 
+    /// Loads the pull request again because the user asked, saying so in the
+    /// status bar.
     pub fn refresh(&mut self, cx: &mut Context<Self>) {
-        let visiting = match &self.loaded {
-            Some(loaded) => Visiting::Continue(loaded.visit.clone()),
-            None => Visiting::Start,
-        };
-        self.reload(visiting, cx);
+        self.reload(self.visiting(), true, cx);
     }
 
-    fn reload(&mut self, visiting: Visiting, cx: &mut Context<Self>) {
-        self.generation += 1;
+    /// Loads the pull request again without a word, for keeping its
+    /// comments and reviews current. The diff never changes this way: once
+    /// the head has moved, what is on screen stays as it is until the user
+    /// refreshes. Not while it is loading already, nor while a comment or a
+    /// review is being written. Returns whether a load was started.
+    pub fn refresh_quietly(&mut self, cx: &mut Context<Self>) -> bool {
+        if self.loading
+            || self.head_moved
+            || self.editor.is_some()
+            || self.submit_dialog.is_some()
+            || self.submitting
+        {
+            return false;
+        }
+        let visiting = match &self.loaded {
+            Some(loaded) => Visiting::Watch {
+                visit: loaded.visit.clone(),
+                head_sha: loaded.pull.head_sha.clone(),
+            },
+            None => Visiting::Start,
+        };
+        self.reload(visiting, false, cx);
+        true
+    }
+
+    fn visiting(&self) -> Visiting {
+        match &self.loaded {
+            Some(loaded) => Visiting::Continue(loaded.visit.clone()),
+            None => Visiting::Start,
+        }
+    }
+
+    /// Loads the pull request, in place of any load under way. `announce`
+    /// puts the progress and the outcome in the status bar.
+    fn reload(&mut self, visiting: Visiting, announce: bool, cx: &mut Context<Self>) {
         self.loading = true;
         self.error = None;
         let client = self.client.clone();
         let store = self.store.clone();
         let reference = self.reference.clone();
-        cx.emit(ReviewEvent::Status(format!("Loading {reference}…")));
-        self._load_task = self.load_in_background(
+        if announce {
+            cx.emit(ReviewEvent::Status(format!("Loading {reference}…")));
+        }
+        self._load_task = self.in_background(
             cx,
             move || session::load(&client, &store, &reference, visiting),
-            |this, result, cx| {
+            move |this, result, cx| {
                 this.loading = false;
                 match result {
-                    Ok(loaded) => this.install(loaded, cx),
+                    Ok(loaded) => this.install(loaded, announce, cx),
+                    // What is on screen is still good: try again next time.
+                    Err(error) if !announce && this.loaded.is_some() => {
+                        log::warn!("refreshing {} failed: {error:#}", this.reference);
+                    }
                     Err(error) => {
                         this.error = Some(format!("{error:#}"));
                         cx.emit(ReviewEvent::Status(format!(
@@ -394,7 +434,7 @@ impl Review {
         cx.notify();
     }
 
-    fn install(&mut self, loaded: Loaded, cx: &mut Context<Self>) {
+    fn install(&mut self, loaded: Loaded, announce: bool, cx: &mut Context<Self>) {
         let previous_head = self
             .loaded
             .as_ref()
@@ -403,6 +443,15 @@ impl Review {
             .as_ref()
             .is_some_and(|sha| sha != &loaded.pull.head_sha);
         let first_load = self.loaded.is_none();
+        self.head_moved = head_changed && !announce;
+        if self.head_moved {
+            // Only the user moves the diff under review to a new head.
+            cx.emit(ReviewEvent::Notify(format!(
+                "{} has new commits. Refresh to load them.",
+                self.reference
+            )));
+            return;
+        }
         self.threads = Arc::new(loaded.pull.threads.clone());
         self.drafts = Arc::new(loaded.drafts.clone());
         self.notes = Arc::new(loaded.notes.clone());
@@ -419,13 +468,16 @@ impl Review {
         } else {
             format!("Since your last visit: {}", whats_new.summary())
         };
-        cx.emit(ReviewEvent::Status(status));
+        if announce || first_load {
+            cx.emit(ReviewEvent::Status(status));
+        }
         let loaded = Arc::new(loaded);
         self.loaded = Some(loaded.clone());
         if let Some(title) = self.window_title() {
             cx.emit(ReviewEvent::Title(title));
         }
         if first_load || head_changed {
+            self.generation += 1;
             self.full_context = false;
             self.sources = Arc::default();
             self.since = None;
@@ -542,8 +594,8 @@ impl Review {
         let client = self.client.clone();
         let key = (previous_head.clone(), loaded.pull.head_sha.clone());
         self.since_loading = true;
-        // Not `load_in_background`: a refresh that finds the same head does
-        // not start this again, so the result must survive it.
+        // Not `load_in_background`: whether the result still applies depends
+        // on the visit as well as the head, and is checked below.
         self.in_background(
             cx,
             move || {
@@ -1012,7 +1064,7 @@ impl Review {
                     let anchor = self.diff.read(cx).top_visible_line(DiffSide::Modified);
                     self.show_full_diff_at(anchor, cx);
                 }
-                self.reload(Visiting::Continue(visit), cx);
+                self.reload(Visiting::Continue(visit), true, cx);
             }
             Err(error) => cx.emit(ReviewEvent::Notify(format!("Couldn't save: {error}"))),
         }
