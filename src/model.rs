@@ -407,8 +407,8 @@ pub struct DraftComment {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Note {
     pub id: i64,
-    /// The lines it is about. None for a note on the pull request as a whole.
-    pub at: Option<NoteLocation>,
+    /// The lines it is about.
+    pub at: NoteLocation,
     pub body: String,
     /// Whether an agent wrote it, rather than the person reviewing.
     pub by_agent: bool,

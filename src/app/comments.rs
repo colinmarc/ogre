@@ -115,13 +115,13 @@ impl EditorTarget {
         };
         Some(Note {
             id: 0,
-            at: Some(NoteLocation {
+            at: NoteLocation {
                 path: path.clone(),
                 side: *side,
                 start_line: *start_line,
                 line: *line,
                 on: on.clone(),
-            }),
+            },
             body,
             by_agent: false,
             priority: None,
@@ -264,9 +264,10 @@ impl AnnotationModel {
             ));
         }
         for note in self.notes.iter() {
-            let Some(at) = note.at.as_ref().filter(|at| shown.has_note(at)) else {
+            let at = &note.at;
+            if !shown.has_note(at) {
                 continue;
-            };
+            }
             annotations.push(DiffAnnotation::line(
                 SharedString::from(format!("note-{}", note.id)),
                 DiffLinePosition::new(at.path.clone(), diff_side(at.side), at.line as usize),
@@ -1306,7 +1307,7 @@ mod tests {
             on: None,
         };
         let note = target.note("hmm".into()).unwrap();
-        let at = note.at.unwrap();
+        let at = note.at;
         assert_eq!((at.path.as_str(), at.side), ("src/lib.rs", Side::Left));
         assert_eq!((at.start_line, at.line), (Some(3), 5));
         assert_eq!((note.body.as_str(), note.by_agent), ("hmm", false));

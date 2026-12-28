@@ -1,10 +1,6 @@
 use gpui_kit::component::{
-    ActiveTheme as _, Icon, IconName, Sizable as _, StyledExt as _,
-    button::{Button, ButtonVariants as _},
-    diff::DiffLinePosition,
-    h_flex,
-    scroll::ScrollableElement as _,
-    v_flex,
+    ActiveTheme as _, Icon, IconName, Sizable as _, StyledExt as _, diff::DiffLinePosition, h_flex,
+    scroll::ScrollableElement as _, v_flex,
 };
 use gpui_kit::{
     AnyElement, App, Context, Hsla, InteractiveElement as _, IntoElement, ParentElement as _,
@@ -16,7 +12,7 @@ use jiff::Timestamp;
 use super::comments::avatar;
 use super::reactions::{reaction_picker, reaction_pills};
 use super::review::{Review, diff_side};
-use crate::format::{plural, preview, preview_all, relative, short_sha, split_path};
+use crate::format::{plural, preview, relative, short_sha, split_path};
 use crate::model::{Comment, Commit, ForcePush, Note, Review as PullReview, ReviewState, Thread};
 use crate::session::Revision;
 use crate::session::{self, TimelineItem};
@@ -189,12 +185,8 @@ impl Review {
     pub fn confirm_conversation(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         match self.conversation_cursor.clone() {
             Some(RowKey::Note(id)) => {
-                if self.notes.iter().any(|n| n.id == id && n.at.is_some()) {
-                    self.jump_to_note(id, window, cx);
-                    self.focus_diff(window, cx);
-                } else {
-                    self.toggle_note(id, cx);
-                }
+                self.jump_to_note(id, window, cx);
+                self.focus_diff(window, cx);
             }
             Some(RowKey::Group(key)) => self.toggle_group(&key, cx),
             Some(RowKey::Thread(thread_ix)) => {
@@ -251,13 +243,6 @@ impl Review {
                     cx.notify();
                 }),
             )
-    }
-
-    fn toggle_note(&mut self, id: i64, cx: &mut Context<Self>) {
-        if !self.expanded_notes.remove(&id) {
-            self.expanded_notes.insert(id);
-        }
-        cx.notify();
     }
 
     fn toggle_group(&mut self, key: &str, cx: &mut Context<Self>) {
@@ -354,7 +339,7 @@ impl Review {
             .notes
             .iter()
             .find(|n| n.id == note_id)
-            .and_then(|n| n.at.clone())
+            .map(|n| n.at.clone())
         else {
             return;
         };
@@ -402,34 +387,17 @@ impl Review {
     fn render_note_row(&self, note: &Note, window: &Window, cx: &Context<Self>) -> AnyElement {
         let muted = cx.theme().muted_foreground;
         let note_id = note.id;
-        // A note on lines is in full in the diff. One on the pull request
-        // has nowhere else to be read, so it opens here.
-        let location = match &note.at {
-            Some(at) => {
-                let (_, name) = split_path(&at.path);
-                match &at.on {
-                    Some(on) => format!("{name}:{} in {}", at.line, short_sha(on.commit(at.side))),
-                    None => format!("{name}:{}", at.line),
-                }
-            }
-            None => "pull request".to_string(),
+        let at = &note.at;
+        let (_, name) = split_path(&at.path);
+        let location = match &at.on {
+            Some(on) => format!("{name}:{} in {}", at.line, short_sha(on.commit(at.side))),
+            None => format!("{name}:{}", at.line),
         };
-        let on_lines = note.at.is_some();
-        let expanded = !on_lines && self.expanded_notes.contains(&note_id);
-        let body = if expanded {
-            body_preview(format!("private-note-body-{note_id}"), &note.body, true, cx)
-        } else {
-            let text = if on_lines {
-                preview(&note.body, 160)
-            } else {
-                preview_all(&note.body, 160)
-            };
-            div()
-                .text_sm()
-                .text_color(cx.theme().foreground.opacity(0.85))
-                .child(text)
-                .into_any_element()
-        };
+        // The note is in full in the diff, where a click takes you.
+        let body = div()
+            .text_sm()
+            .text_color(cx.theme().foreground.opacity(0.85))
+            .child(preview(&note.body, 160));
         self.row(
             RowKey::Note(note_id),
             SharedString::from(format!("private-note-{note_id}")),
@@ -464,27 +432,8 @@ impl Review {
                 )
                 .child(body),
         )
-        .child(if on_lines {
-            jump_icon(cx)
-        } else {
-            Button::new(SharedString::from(format!("delete-private-note-{note_id}")))
-                .ghost()
-                .xsmall()
-                .icon(gpui_kit::assets::IconName::Trash)
-                .tooltip("Delete note")
-                .on_click(cx.listener(move |this, _, window, cx| {
-                    cx.stop_propagation();
-                    this.delete_note(note_id, window, cx)
-                }))
-                .into_any_element()
-        })
-        .on_click(cx.listener(move |this, _, window, cx| {
-            if on_lines {
-                this.jump_to_note(note_id, window, cx)
-            } else {
-                this.toggle_note(note_id, cx)
-            }
-        }))
+        .child(jump_icon(cx))
+        .on_click(cx.listener(move |this, _, window, cx| this.jump_to_note(note_id, window, cx)))
         .into_any_element()
     }
 
@@ -683,17 +632,16 @@ impl Review {
                 format!("{} · only on this machine", self.notes.len()),
                 cx,
             )));
-            // Notes left in one go are one row, which opens to show each.
+            // Notes you left in one go are one row, which opens to show
+            // each. An agent's are each their own row.
             let runs = self.notes.chunk_by(|a, b| {
-                a.by_agent == b.by_agent && left_together(a.created_at, b.created_at)
+                !a.by_agent && !b.by_agent && left_together(a.created_at, b.created_at)
             });
             for run in runs {
                 let mut indent = false;
                 if run.len() > 1 {
                     let key = format!("notes:{}", run[0].id);
-                    let files = run
-                        .iter()
-                        .filter_map(|n| Some(n.at.as_ref()?.path.as_str()));
+                    let files = run.iter().map(|n| n.at.path.as_str());
                     let header = GroupHeader {
                         icon: None,
                         who: div()

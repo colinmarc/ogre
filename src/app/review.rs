@@ -60,8 +60,6 @@ pub struct Review {
     pub(super) commits_focus: FocusHandle,
     pub(super) search: Option<super::search::Search>,
     pub(super) expanded_activity: HashSet<u64>,
-    /// Notes on the pull request shown in full in the conversation.
-    pub(super) expanded_notes: HashSet<i64>,
     /// The runs of notes or comments opened up there.
     pub(super) expanded_groups: HashSet<String>,
     pub(super) conversation_jump: Option<usize>,
@@ -187,7 +185,6 @@ impl Review {
             commits_focus,
             search: None,
             expanded_activity: HashSet::new(),
-            expanded_notes: HashSet::new(),
             expanded_groups: HashSet::new(),
             conversation_jump: None,
             conversation_focus,

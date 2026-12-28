@@ -359,15 +359,15 @@ impl Store {
         let key = pull.to_string();
         self.with(|c| {
             let mut statement = c.prepare(
-                "SELECT id, path, side, start_line, line, body, by_agent, created_at, from_sha, to_sha, priority FROM notes WHERE pull = ?1 ORDER BY id",
+                "SELECT id, path, side, start_line, line, body, by_agent, created_at, from_sha, to_sha, priority FROM notes WHERE pull = ?1 AND path IS NOT NULL AND line IS NOT NULL ORDER BY id",
             )?;
             let rows = statement.query_map(params![key], |row| {
                 Ok((
                     row.get::<_, i64>(0)?,
-                    row.get::<_, Option<String>>(1)?,
+                    row.get::<_, String>(1)?,
                     row.get::<_, Option<String>>(2)?,
                     row.get::<_, Option<i64>>(3)?,
-                    row.get::<_, Option<i64>>(4)?,
+                    row.get::<_, i64>(4)?,
                     row.get::<_, String>(5)?,
                     row.get::<_, bool>(6)?,
                     row.get::<_, String>(7)?,
@@ -382,7 +382,7 @@ impl Store {
                     row?;
                 notes.push(Note {
                     id,
-                    at: path.zip(line).map(|(path, line)| NoteLocation {
+                    at: NoteLocation {
                         path,
                         side: if side.as_deref() == Some("LEFT") {
                             Side::Left
@@ -392,7 +392,7 @@ impl Store {
                         start_line: start_line.map(|l| l as u64),
                         line: line as u64,
                         on: from.zip(to).map(|(from, to)| CommitRange { from, to }),
-                    }),
+                    },
                     body,
                     by_agent,
                     priority: priority.and_then(|p| p.parse::<Priority>().ok()),
@@ -405,17 +405,17 @@ impl Store {
 
     pub fn insert_note(&self, pull: &PullRef, note: &Note) -> Result<i64> {
         let key = pull.to_string();
-        let at = note.at.as_ref();
-        let on = at.and_then(|at| at.on.as_ref());
+        let at = &note.at;
+        let on = at.on.as_ref();
         self.with(|c| {
             c.execute(
                 "INSERT INTO notes (pull, path, side, start_line, line, body, by_agent, created_at, from_sha, to_sha, priority) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
                 params![
                     key,
-                    at.map(|at| at.path.as_str()),
-                    at.map(|at| at.side.api_name()),
-                    at.and_then(|at| at.start_line).map(|l| l as i64),
-                    at.map(|at| at.line as i64),
+                    at.path,
+                    at.side.api_name(),
+                    at.start_line.map(|l| l as i64),
+                    at.line as i64,
                     note.body,
                     note.by_agent,
                     note.created_at.to_string(),
@@ -883,7 +883,7 @@ mod tests {
         let store = Store::open_in_memory()?;
         let on_lines = Note {
             id: 0,
-            at: Some(NoteLocation {
+            at: NoteLocation {
                 path: "src/main.rs".into(),
                 side: Side::Left,
                 start_line: Some(3),
@@ -892,21 +892,27 @@ mod tests {
                     from: "parent".into(),
                     to: "commit".into(),
                 }),
-            }),
+            },
             body: "check this".into(),
             by_agent: true,
             priority: Some(Priority::P2),
             created_at: Timestamp::now(),
         };
-        let on_pull = Note {
-            at: None,
+        let mine = Note {
+            at: NoteLocation {
+                path: "src/lib.rs".into(),
+                side: Side::Right,
+                start_line: None,
+                line: 9,
+                on: None,
+            },
             body: "overall".into(),
             by_agent: false,
             priority: None,
             ..on_lines.clone()
         };
         let first = store.insert_note(&pull(), &on_lines)?;
-        let second = store.insert_note(&pull(), &on_pull)?;
+        let second = store.insert_note(&pull(), &mine)?;
         store.update_note_body(second, "overall: fine")?;
         store.clear_drafts(&pull())?;
 
@@ -918,7 +924,7 @@ mod tests {
             (notes[0].priority, notes[1].priority),
             (Some(Priority::P2), None)
         );
-        assert_eq!(notes[1].at, None);
+        assert_eq!(notes[1].at, mine.at);
         assert_eq!(notes[1].body, "overall: fine");
         assert_eq!((notes[1].by_agent, notes[1].author()), (false, "you"));
 

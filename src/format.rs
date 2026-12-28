@@ -50,13 +50,6 @@ pub fn preview(text: &str, max: usize) -> String {
     truncate(&plain(first_line(text)), max)
 }
 
-/// The same for text with nowhere else to be read in full: all of its lines
-/// run together.
-pub fn preview_all(text: &str, max: usize) -> String {
-    let lines: Vec<&str> = text.split_whitespace().collect();
-    truncate(&plain(&lines.join(" ")), max)
-}
-
 /// A line of Markdown as plain text: no emphasis or code marks, no heading
 /// or list marker, and a link as only its text.
 fn plain(line: &str) -> String {
@@ -130,11 +123,6 @@ mod tests {
             "See the docs *now*"
         );
         assert_eq!(preview("- [ ] a[0] * b", 80), "[ ] a[0] * b");
-        assert_eq!(
-            preview_all("**Apo**:\n\nQuery:  fine", 80),
-            "Apo: Query: fine"
-        );
-        assert_eq!(preview_all("one two three", 8), "one two…");
     }
 
     #[test]
