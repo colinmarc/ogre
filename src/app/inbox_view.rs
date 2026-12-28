@@ -30,6 +30,18 @@ pub enum InboxEvent {
 enum Row {
     Header(SharedString, usize),
     Pull(InboxEntry),
+    /// A pull request the filter names that the list doesn't have.
+    Goto(PullRef),
+}
+
+impl Row {
+    fn reference(&self) -> Option<&PullRef> {
+        match self {
+            Row::Header(..) => None,
+            Row::Pull(entry) => Some(&entry.pull.reference),
+            Row::Goto(reference) => Some(reference),
+        }
+    }
 }
 
 pub struct InboxView {
@@ -69,7 +81,7 @@ impl InboxView {
     ) -> Self {
         let filter = cx.new(|cx| {
             InputState::new(window, cx)
-                .placeholder("Filter by title, author or number")
+                .placeholder("Filter, or go to a number or link")
                 .clean_on_escape()
         });
         let subscription = cx.subscribe(&filter, |this, _, event, cx| match event {
@@ -101,6 +113,7 @@ impl InboxView {
 
     pub fn set_current(&mut self, current: Option<PullRef>, cx: &mut Context<Self>) {
         self.current = current;
+        self.rebuild_rows(cx);
         cx.notify();
     }
 
@@ -167,7 +180,7 @@ impl InboxView {
 
     fn rebuild_rows(&mut self, cx: &App) {
         let query = self.filter.read(cx).value();
-        let selected_ref = self.selected_pull().map(|p| p.reference.clone());
+        let selected_ref = self.selected_reference().cloned();
         let previous_ix = self.selected;
         let mut rows = Vec::new();
         for section in &self.sections {
@@ -185,22 +198,63 @@ impl InboxView {
                 rows.push(Row::Pull(entry.clone()));
             }
         }
+        // Whatever the filter names outright can be opened from here, listed
+        // or not. A bare number goes below what it matches in the list.
+        let destinations =
+            inbox::destinations(&query, self.known_repos().iter().map(String::as_str));
+        let exact = match destinations.as_slice() {
+            [only] if query.trim().trim_start_matches('#').parse::<u64>().is_err() => {
+                Some(only.clone())
+            }
+            _ => None,
+        };
+        let unlisted: Vec<Row> = destinations
+            .into_iter()
+            .filter(|reference| !rows.iter().any(|row| row.reference() == Some(reference)))
+            .map(Row::Goto)
+            .collect();
+        if !unlisted.is_empty() {
+            let header = Row::Header("Go to".into(), unlisted.len());
+            if exact.is_some() {
+                rows.splice(0..0, std::iter::once(header).chain(unlisted));
+            } else {
+                rows.push(header);
+                rows.extend(unlisted);
+            }
+        }
         self.rows = Arc::new(rows);
         self.selected = selected_ref
             .and_then(|reference| self.position_of(&reference))
+            .or_else(|| self.position_of(&exact?))
             .or_else(|| self.nearest_pull_row(previous_ix?))
             .or_else(|| self.first_pull_row());
+    }
+
+    /// The repositories a bare number could mean: the open pull request's,
+    /// then the ones in the list.
+    fn known_repos(&self) -> Vec<String> {
+        self.repo
+            .iter()
+            .cloned()
+            .chain(self.current.iter().map(PullRef::repo_slug))
+            .chain(
+                self.sections
+                    .iter()
+                    .flat_map(|section| section.pulls.iter())
+                    .map(|entry| entry.pull.reference.repo_slug()),
+            )
+            .collect()
     }
 
     fn nearest_pull_row(&self, ix: usize) -> Option<usize> {
         let after = self.rows[ix.min(self.rows.len())..]
             .iter()
-            .position(|row| matches!(row, Row::Pull(_)))
+            .position(|row| row.reference().is_some())
             .map(|offset| ix.min(self.rows.len()) + offset);
         after.or_else(|| {
             self.rows[..ix.min(self.rows.len())]
                 .iter()
-                .rposition(|row| matches!(row, Row::Pull(_)))
+                .rposition(|row| row.reference().is_some())
         })
     }
 
@@ -252,11 +306,15 @@ impl InboxView {
     fn position_of(&self, reference: &PullRef) -> Option<usize> {
         self.rows
             .iter()
-            .position(|row| matches!(row, Row::Pull(entry) if &entry.pull.reference == reference))
+            .position(|row| row.reference() == Some(reference))
     }
 
     fn first_pull_row(&self) -> Option<usize> {
-        self.rows.iter().position(|row| matches!(row, Row::Pull(_)))
+        self.rows.iter().position(|row| row.reference().is_some())
+    }
+
+    fn selected_reference(&self) -> Option<&PullRef> {
+        self.rows.get(self.selected?)?.reference()
     }
 
     fn selected_pull(&self) -> Option<&crate::model::PullSummary> {
@@ -283,7 +341,7 @@ impl InboxView {
                 break;
             }
             ix = next;
-            if matches!(self.rows[ix], Row::Pull(_)) {
+            if self.rows[ix].reference().is_some() {
                 self.selected = Some(ix);
                 self.scroll.scroll_to_item(ix, ScrollStrategy::Nearest);
                 cx.notify();
@@ -293,8 +351,8 @@ impl InboxView {
     }
 
     pub fn open_selected(&mut self, cx: &mut Context<Self>) {
-        if let Some(pull) = self.selected_pull() {
-            cx.emit(InboxEvent::Open(pull.reference.clone()));
+        if let Some(reference) = self.selected_reference() {
+            cx.emit(InboxEvent::Open(reference.clone()));
         }
     }
 
@@ -485,6 +543,42 @@ impl InboxView {
                                         .child(format!("{}", pull.comment_count)),
                                 )
                             }),
+                    )
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.selected = Some(ix);
+                        cx.emit(InboxEvent::Open(reference.clone()));
+                        cx.notify();
+                    }))
+                    .into_any_element()
+            }
+            Row::Goto(reference) => {
+                let reference = reference.clone();
+                let is_selected = self.selected == Some(ix);
+                h_flex()
+                    .id(SharedString::from(format!("goto-{reference}")))
+                    .h_12()
+                    .w_full()
+                    .px_4()
+                    .gap_3()
+                    .min_w_0()
+                    .cursor_pointer()
+                    .when(is_selected, |this| this.bg(cx.theme().list_active))
+                    .when(focused && is_selected, |this| {
+                        this.border_l_2()
+                            .border_color(cx.theme().list_active_border)
+                    })
+                    .hover(|this| this.bg(cx.theme().list_hover))
+                    .child(
+                        Icon::new(gpui_kit::assets::IconName::GitPullRequest)
+                            .text_color(cx.theme().muted_foreground),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
+                            .text_sm()
+                            .child(format!("Open {reference}")),
                     )
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.selected = Some(ix);

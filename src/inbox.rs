@@ -1,7 +1,7 @@
 use anyhow::Result;
 
 use crate::github::Client;
-use crate::model::PullSummary;
+use crate::model::{PullRef, PullSummary};
 use crate::store::Store;
 
 #[derive(Clone, Debug)]
@@ -22,6 +22,45 @@ impl InboxEntry {
             .split_whitespace()
             .all(|word| haystack.contains(&word.to_lowercase()))
     }
+}
+
+/// The most repositories a bare number is offered in.
+const MAX_DESTINATIONS: usize = 5;
+
+/// The pull requests `query` names outright, whether or not the inbox lists
+/// them: a link or `owner/repo#123` names one, and a bare number (`123` or
+/// `#123`) names that number in each of `repos`, which are `owner/repo`
+/// slugs, likeliest first.
+pub fn destinations<'a>(query: &str, repos: impl IntoIterator<Item = &'a str>) -> Vec<PullRef> {
+    let query = query.trim();
+    if query.is_empty() || query.contains(char::is_whitespace) {
+        return Vec::new();
+    }
+    let digits = query.strip_prefix('#').unwrap_or(query);
+    if !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit()) {
+        let Ok(number) = digits.parse::<u64>() else {
+            return Vec::new();
+        };
+        let mut found: Vec<PullRef> = Vec::new();
+        for slug in repos {
+            let Some((owner, repo)) = slug.split_once('/') else {
+                continue;
+            };
+            let reference = PullRef {
+                owner: owner.to_string(),
+                repo: repo.to_string(),
+                number,
+            };
+            if !found.contains(&reference) {
+                found.push(reference);
+            }
+            if found.len() == MAX_DESTINATIONS {
+                break;
+            }
+        }
+        return found;
+    }
+    query.parse().into_iter().collect()
 }
 
 #[derive(Clone, Debug)]
@@ -163,6 +202,40 @@ mod tests {
         for query in ["bob", "#124", "fix bob", "alice fix the frobnicator today"] {
             assert!(!entry.matches(query), "{query:?}");
         }
+    }
+
+    #[test]
+    fn a_link_or_reference_is_a_destination() {
+        let expected = PullRef {
+            owner: "o".into(),
+            repo: "r".into(),
+            number: 7,
+        };
+        for query in [
+            "o/r#7",
+            " https://github.com/o/r/pull/7/files ",
+            "ogre://github.com/o/r/pull/7",
+        ] {
+            assert_eq!(destinations(query, ["a/b"]), [expected.clone()], "{query}");
+        }
+        for query in ["", "fix", "o/r", "fix o/r#7", "#", "#x7"] {
+            assert!(destinations(query, ["a/b"]).is_empty(), "{query}");
+        }
+    }
+
+    #[test]
+    fn a_bare_number_is_a_destination_in_each_known_repo() {
+        let names = |query: &str, repos: &[&str]| -> Vec<String> {
+            destinations(query, repos.iter().copied())
+                .iter()
+                .map(PullRef::to_string)
+                .collect()
+        };
+        assert_eq!(names("12", &["o/r", "a/b", "o/r"]), ["o/r#12", "a/b#12"]);
+        assert_eq!(names(" #12 ", &["o/r"]), ["o/r#12"]);
+        assert!(names("12", &[]).is_empty());
+        let many = ["a/1", "a/2", "a/3", "a/4", "a/5", "a/6", "a/7"];
+        assert_eq!(names("3", &many).len(), MAX_DESTINATIONS);
     }
 
     #[test]
