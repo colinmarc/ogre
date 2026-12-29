@@ -1172,10 +1172,7 @@ impl Review {
             cx,
             move || crate::session::submit_comment(&client, &store, &loaded, &draft),
             move |this, result, cx| match result {
-                Ok(_) => {
-                    cx.emit(ReviewEvent::Notify("Comment posted".into()));
-                    this.refresh_after_posting([draft_id], cx);
-                }
+                Ok(_) => this.refresh_after_posting([draft_id], cx),
                 Err(error) => {
                     Arc::make_mut(&mut this.posting_drafts).remove(&draft_id);
                     cx.emit(ReviewEvent::Notify(format!(
