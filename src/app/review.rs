@@ -60,9 +60,9 @@ pub struct Review {
     pub(super) commits_focus: FocusHandle,
     pub(super) search: Option<super::search::Search>,
     pub(super) expanded_activity: HashSet<u64>,
-    /// What happened on the pull request, in order.
+    /// What happened on the pull request, newest first.
     pub(super) activity: ListNav,
-    /// Set for the activity to open on what is new, or on the latest.
+    /// Set for the activity to open on the latest, at the top.
     pub(super) activity_placed: bool,
     /// What has been written on it, in the order of the diff.
     pub(super) comment_list: ListNav,

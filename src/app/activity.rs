@@ -161,9 +161,10 @@ impl Event {
 /// How long one person can go between commits for them to count as one push.
 const PUSH_GAP_SECONDS: i64 = 6 * 3600;
 
-/// Everything that happened on a pull request, oldest first. Commits are
-/// gathered into pushes, which end wherever anything else happened, and the
-/// comments of a review are kept with it.
+/// Everything that happened on a pull request, oldest first, which the list
+/// shows the other way around. Commits are gathered into pushes, which end
+/// wherever anything else happened, and the comments of a review are kept
+/// with it.
 pub(super) fn events(pull: &PullRequest, threads: &[Thread]) -> Vec<Event> {
     let submitted: HashSet<u64> = pull
         .reviews
@@ -623,13 +624,14 @@ impl Review {
             .into_iter()
             .find(|r| matches!(r, Revision::SinceLastVisit { .. }));
 
+        // Newest first, with the line under whatever is new.
         let mut rows: Vec<(Option<RowKey>, AnyElement)> = Vec::new();
-        let mut divider = None;
         let mut any_new = false;
-        for (ix, event) in events.iter().enumerate() {
+        let mut divided = false;
+        for event in events.iter().rev() {
             let new = since.is_some_and(|s| event.at() > s);
-            if new && !any_new && ix > 0 {
-                divider = Some(rows.len());
+            if !new && any_new && !divided {
+                divided = true;
                 rows.push(self.render_last_visit(since_last_visit.clone(), window, cx));
             }
             any_new |= new;
@@ -639,12 +641,9 @@ impl Review {
         if rows.is_empty() {
             rows.push(plain(empty_message("Nothing has happened yet", cx)));
         }
-        // Opens on what is new, or failing that on the latest.
+        // Opens on the latest, which is where anything new is.
         if std::mem::take(&mut self.activity_placed) {
-            match divider {
-                Some(divider) => self.activity.scroll.scroll_to_top_of_item(divider),
-                None => self.activity.scroll.scroll_to_bottom(),
-            }
+            self.activity.scroll.scroll_to_top_of_item(0);
         }
 
         let (additions, deletions) = loaded
