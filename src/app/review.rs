@@ -83,6 +83,9 @@ pub struct Review {
     pub(super) busy_reactions: HashSet<(String, Reaction)>,
     /// Pending comments on their way to GitHub on their own.
     pub(super) posting_drafts: Arc<std::collections::HashSet<i64>>,
+    /// Those of them GitHub has taken. They stay on screen until the next
+    /// load brings the comments they became, so nothing blinks out between.
+    pub(super) posted_drafts: HashSet<i64>,
     pub(super) selected_file: Option<SharedString>,
     pub(super) hovered_line: Option<DiffLinePosition>,
     pub(super) files_focus: FocusHandle,
@@ -208,6 +211,7 @@ impl Review {
             busy_threads: Arc::default(),
             busy_reactions: HashSet::new(),
             posting_drafts: Arc::default(),
+            posted_drafts: HashSet::new(),
             selected_file: None,
             hovered_line: None,
             files_focus,
@@ -422,6 +426,7 @@ impl Review {
             move || session::load(&client, &store, &reference, visiting),
             move |this, result, cx| {
                 this.loading = false;
+                this.drop_posted_drafts();
                 match result {
                     Ok(loaded) => this.install(loaded, announce, cx),
                     // What is on screen is still good: try again next time.
@@ -439,6 +444,34 @@ impl Review {
             },
         );
         cx.notify();
+    }
+
+    /// Loads the pull request again for the comments that `posted` have
+    /// become on GitHub. Until that load ends they stay where they are,
+    /// still marked as on their way, and then give way to the comments in
+    /// the same frame.
+    pub(super) fn refresh_after_posting(
+        &mut self,
+        posted: impl IntoIterator<Item = i64>,
+        cx: &mut Context<Self>,
+    ) {
+        for draft_id in posted {
+            Arc::make_mut(&mut self.posting_drafts).insert(draft_id);
+            self.posted_drafts.insert(draft_id);
+        }
+        self.refresh(cx);
+    }
+
+    /// Takes away the pending comments that were posted, now that a load
+    /// begun after they were has ended. Whether it worked or not, they are
+    /// no longer pending.
+    fn drop_posted_drafts(&mut self) {
+        if self.posted_drafts.is_empty() {
+            return;
+        }
+        let posted = std::mem::take(&mut self.posted_drafts);
+        Arc::make_mut(&mut self.posting_drafts).retain(|id| !posted.contains(id));
+        Arc::make_mut(&mut self.drafts).retain(|draft| !posted.contains(&draft.id));
     }
 
     fn install(&mut self, loaded: Loaded, announce: bool, cx: &mut Context<Self>) {

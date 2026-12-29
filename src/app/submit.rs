@@ -97,6 +97,18 @@ impl SubmitDialog {
             cx.notify();
             return;
         }
+        // A pending comment being posted on its own, or just posted, mustn't
+        // go out a second time with the rest.
+        let posting = self
+            .review
+            .read_with(cx, |review, _| !review.posting_drafts.is_empty())
+            .unwrap_or(false);
+        if posting {
+            self.error =
+                Some("A comment is still on its way to GitHub. Try again in a moment.".into());
+            cx.notify();
+            return;
+        }
         self.submitting = true;
         self.error = None;
         cx.notify();
@@ -375,17 +387,18 @@ impl Review {
         let client = self.client.clone();
         let store = self.store.clone();
         let drafts = self.drafts.clone();
+        let posting = drafts.clone();
         self.in_background(
             cx,
             move || {
-                session::submit_review(&client, &store, &loaded, verdict, &body, &drafts)?;
+                session::submit_review(&client, &store, &loaded, verdict, &body, &posting)?;
                 anyhow::Ok(())
             },
             move |this, result, cx| {
                 this.submitting = false;
                 match result {
                     Ok(()) => {
-                        this.drafts = Arc::new(Vec::new());
+                        let posted: Vec<i64> = drafts.iter().map(|draft| draft.id).collect();
                         if let Some(dialog) = this.submit_dialog.take() {
                             dialog.update(cx, |dialog, cx| {
                                 dialog.finished(None, cx);
@@ -399,7 +412,7 @@ impl Review {
                             ReviewVerdict::Comment => "Review comments posted".to_string(),
                             ReviewVerdict::RequestChanges => "Changes requested".to_string(),
                         }));
-                        this.refresh(cx);
+                        this.refresh_after_posting(posted, cx);
                     }
                     Err(error) => {
                         if let Some(dialog) = &this.submit_dialog {

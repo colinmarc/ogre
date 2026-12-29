@@ -432,7 +432,11 @@ impl AnnotationModel {
             match self.drafts.iter().find(|d| d.id == draft_id) {
                 Some(draft) => (
                     self.render_draft(draft, window, cx),
-                    "Pending comment",
+                    if self.posting.contains(&draft_id) || self.submitting {
+                        "Posting comment…"
+                    } else {
+                        "Pending comment"
+                    },
                     accent,
                 ),
                 None => return div().into_any_element(),
@@ -752,7 +756,7 @@ impl AnnotationModel {
                 draft.created_at,
                 false,
                 false,
-                Some("pending"),
+                Some(if locked { "posting…" } else { "pending" }),
                 None,
                 window,
                 cx,
@@ -1167,17 +1171,16 @@ impl Review {
         self.in_background(
             cx,
             move || crate::session::submit_comment(&client, &store, &loaded, &draft),
-            move |this, result, cx| {
-                Arc::make_mut(&mut this.posting_drafts).remove(&draft_id);
-                match result {
-                    Ok(_) => {
-                        Arc::make_mut(&mut this.drafts).retain(|d| d.id != draft_id);
-                        cx.emit(ReviewEvent::Notify("Comment posted".into()));
-                        this.refresh(cx);
-                    }
-                    Err(error) => cx.emit(ReviewEvent::Notify(format!(
+            move |this, result, cx| match result {
+                Ok(_) => {
+                    cx.emit(ReviewEvent::Notify("Comment posted".into()));
+                    this.refresh_after_posting([draft_id], cx);
+                }
+                Err(error) => {
+                    Arc::make_mut(&mut this.posting_drafts).remove(&draft_id);
+                    cx.emit(ReviewEvent::Notify(format!(
                         "Couldn't post comment: {error:#}"
-                    ))),
+                    )));
                 }
             },
         )
