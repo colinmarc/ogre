@@ -459,7 +459,13 @@ impl Review {
             Button::new(SharedString::from(format!("resolve-{node_id}")))
                 .ghost()
                 .xsmall()
-                .icon(IconName::CircleCheck)
+                // A check says the thread is resolved, so an open one gets an
+                // empty circle to fill in.
+                .icon(if thread.resolved {
+                    Icon::new(IconName::CircleCheck)
+                } else {
+                    Icon::new(gpui_kit::assets::IconName::Circle)
+                })
                 .disabled(self.busy_threads.contains(&node_id))
                 .tooltip(if resolve {
                     "Resolve thread"

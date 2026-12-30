@@ -643,7 +643,7 @@ impl AnnotationModel {
                             .icon(if resolved {
                                 Icon::new(IconName::Undo)
                             } else {
-                                Icon::new(IconName::CircleCheck)
+                                Icon::new(gpui_kit::assets::IconName::Circle)
                             })
                             .label(if resolved { "Unresolve" } else { "Resolve" })
                             .loading(busy)

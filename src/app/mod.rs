@@ -147,6 +147,7 @@ gpui_kit::assets::icon_assets!(
         FileDiff,
         Columns2,
         Rows2,
+        Circle,
         CircleDot,
         Locate,
         Code,
