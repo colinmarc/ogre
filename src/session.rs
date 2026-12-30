@@ -139,15 +139,7 @@ impl WhatsNew {
 
     /// "1 new commit, 2 new comments"
     pub fn summary(&self) -> String {
-        self.describe("new ")
-    }
-
-    /// "new: 1 commit, 2 comments"
-    pub fn compact(&self) -> String {
-        format!("new: {}", self.describe(""))
-    }
-
-    fn describe(&self, new: &str) -> String {
+        let new = "new ";
         let mut parts = Vec::new();
         if self.commits > 0 {
             parts.push(format!(
@@ -983,10 +975,6 @@ mod tests {
         assert_eq!(
             new.summary(),
             "1 new commit, 2 force-pushes, 1 new review, 2 new comments"
-        );
-        assert_eq!(
-            new.compact(),
-            "new: 1 commit, 2 force-pushes, 1 review, 2 comments"
         );
         let one = WhatsNew {
             force_pushes: 1,

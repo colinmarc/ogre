@@ -440,6 +440,8 @@ impl Workspace {
         let review = self.current_review().cloned();
         let has_review = review.is_some();
         let open_threads = review.as_ref().map_or(0, |r| r.read(cx).open_threads());
+        let new_comments = review.as_ref().map_or(0, |r| r.read(cx).new_comments());
+        let has_news = review.as_ref().is_some_and(|r| r.read(cx).has_news());
         let tabs = [
             (
                 SidebarTab::Files,
@@ -470,13 +472,26 @@ impl Workspace {
                             .gap_0p5()
                             .children(tabs.into_iter().map(|(tab, label, action)| {
                                 let active = self.sidebar_tab == tab;
-                                let quiet_count = (tab == SidebarTab::Comments && open_threads > 0)
-                                    .then_some(open_threads);
+                                // What is new counts for more than what is
+                                // open, and the list itself says both.
+                                let comments = tab == SidebarTab::Comments;
+                                let new_count =
+                                    (comments && new_comments > 0).then_some(new_comments);
+                                let quiet_count =
+                                    (comments && new_count.is_none() && open_threads > 0)
+                                        .then_some(open_threads);
+                                let tooltip = match (new_count, quiet_count) {
+                                    (Some(new), _) => {
+                                        format!("{label} · {new} new since your last visit")
+                                    }
+                                    (None, Some(open)) => format!("{label} · {open} open"),
+                                    (None, None) => label.to_string(),
+                                };
                                 Button::new(SharedString::from(format!("tab-{label}")))
                                     .ghost()
                                     .xsmall()
                                     .disabled(!has_review)
-                                    .tooltip_with_action(label, action, Some(CONTEXT))
+                                    .tooltip_with_action(tooltip, action, Some(CONTEXT))
                                     .child(
                                         h_flex()
                                             .gap_1p5()
@@ -494,6 +509,13 @@ impl Workspace {
                                                         .text_color(cx.theme().muted_foreground)
                                                         .child(format!("{count}")),
                                                 )
+                                            })
+                                            .when_some(new_count, |this, count| {
+                                                this.child(
+                                                    div()
+                                                        .text_color(cx.theme().primary)
+                                                        .child(format!("{count}")),
+                                                )
                                             }),
                                     )
                                     .when(active, |this| this.bg(cx.theme().sidebar_accent))
@@ -502,6 +524,25 @@ impl Workspace {
                                     }))
                             })),
                     )
+                    .when(has_news, |this| {
+                        this.child(
+                            Button::new("mark-seen")
+                                .ghost()
+                                .xsmall()
+                                .icon(Icon::new(gpui_kit::assets::IconName::CheckCheck))
+                                .accessibility_label("Mark as seen")
+                                .tooltip_with_action(
+                                    "Mark everything as seen",
+                                    &MarkAllSeen,
+                                    Some(CONTEXT),
+                                )
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    if let Some(review) = this.current_review().cloned() {
+                                        review.update(cx, |review, cx| review.mark_all_seen(cx));
+                                    }
+                                })),
+                        )
+                    })
                     .child(
                         Button::new("sidebar-refresh")
                             .ghost()

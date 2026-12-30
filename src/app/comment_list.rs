@@ -143,6 +143,34 @@ impl Review {
         self.threads.iter().filter(open).count()
     }
 
+    /// How many comments someone else has written since the last visit
+    /// that the reviewer has yet to go to.
+    pub fn new_comments(&self) -> usize {
+        let Some(loaded) = &self.loaded else {
+            return 0;
+        };
+        let filter = self.comment_filter();
+        let threads = self.threads.iter().flat_map(|t| t.comments.iter());
+        let comments = threads
+            .chain(loaded.pull.comments.iter())
+            .filter(|c| filter.is_new(c.created_at, &c.author) && self.unseen_comment(c))
+            .count();
+        let reviews = loaded.pull.reviews.iter().filter(|review| {
+            !review.body.trim().is_empty()
+                && review
+                    .submitted_at
+                    .is_some_and(|at| filter.is_new(at, &review.author))
+                && self.unseen(&Seen::Review(review.id))
+        });
+        comments + reviews.count()
+    }
+
+    /// Whether anything at all has happened since the last visit.
+    pub fn has_news(&self) -> bool {
+        let loaded = self.loaded.as_ref();
+        loaded.is_some_and(|loaded| !loaded.whats_new().is_empty())
+    }
+
     fn toggle_resolved(&mut self, cx: &mut Context<Self>) {
         self.show_resolved = !self.show_resolved;
         cx.notify();
