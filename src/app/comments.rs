@@ -1,3 +1,4 @@
+use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 use std::sync::Arc;
@@ -14,8 +15,9 @@ use gpui_kit::component::{
 };
 use gpui_kit::{
     AnyElement, App, AppContext as _, Context, Entity, InteractiveElement as _, IntoElement,
-    ParentElement as _, SharedString, StatefulInteractiveElement as _, Styled as _,
-    StyledImage as _, Subscription, WeakEntity, Window, div, prelude::FluentBuilder as _,
+    ParentElement as _, Pixels, SharedString, StatefulInteractiveElement as _, Styled as _,
+    StyledImage as _, Subscription, WeakEntity, Window, canvas, div, prelude::FluentBuilder as _,
+    px,
 };
 use jiff::Timestamp;
 
@@ -354,6 +356,13 @@ impl Review {
     }
 }
 
+/// The threads the diff has on screen, by node id, as of when it was last
+/// drawn.
+pub type InView = Rc<RefCell<HashSet<String>>>;
+
+/// How much of a tall thread has to be on screen for it to count as there.
+const IN_VIEW: Pixels = px(48.);
+
 pub struct AnnotationModel {
     review: WeakEntity<Review>,
     threads: Arc<Vec<Thread>>,
@@ -368,6 +377,7 @@ pub struct AnnotationModel {
     busy: Arc<HashSet<String>>,
     posting: Arc<HashSet<i64>>,
     submitting: bool,
+    in_view: InView,
 }
 
 const EDITOR_ID: &str = "comment-editor";
@@ -407,6 +417,7 @@ impl AnnotationModel {
             busy: review.busy_threads.clone(),
             posting: review.posting_drafts.clone(),
             submitting: review.submitting,
+            in_view: review.threads_in_view.clone(),
         })
     }
 
@@ -552,6 +563,25 @@ impl AnnotationModel {
             .flatten();
         v_flex()
             .w_full()
+            .relative()
+            // Draws nothing: it is there to say when the thread is on screen.
+            .child({
+                let (in_view, node_id) = (self.in_view.clone(), node_id.clone());
+                canvas(
+                    |_, _, _| {},
+                    move |bounds, _, window, _| {
+                        let height = bounds.size.height;
+                        let shown = bounds.intersect(&window.content_mask().bounds).size;
+                        if height > px(0.) && shown.height >= height.min(IN_VIEW) {
+                            in_view.borrow_mut().insert(node_id);
+                        }
+                    },
+                )
+                .absolute()
+                .top_0()
+                .left_0()
+                .size_full()
+            })
             .when_some(excerpt, |this, hunk| {
                 this.child(render_excerpt(&hunk, thread.original_line, cx))
             })
@@ -1060,6 +1090,10 @@ impl Review {
             cx.emit(ReviewEvent::Notify("Write something first".into()));
             return None;
         }
+        if let EditorTarget::Reply { thread_node_id, .. } = &editor.target {
+            // Answering it is as good as reading it.
+            self.see_thread(&thread_node_id.clone());
+        }
         let mut drafts = (*self.drafts).clone();
         let result = match editor.target.save(body) {
             Edit::Insert(mut draft) => self.store.insert_draft(&self.reference, &draft).map(|id| {
@@ -1208,6 +1242,7 @@ impl Review {
 
     pub fn set_thread_resolved(&mut self, node_id: String, resolved: bool, cx: &mut Context<Self>) {
         Arc::make_mut(&mut self.busy_threads).insert(node_id.clone());
+        self.see_thread(&node_id);
         cx.notify();
         let client = self.client.clone();
         let thread = node_id.clone();

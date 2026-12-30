@@ -16,7 +16,7 @@ use super::reactions::{reaction_picker, reaction_pills};
 use super::review::{Review, diff_side};
 use crate::format::{count, preview, relative, short_sha, split_path};
 use crate::model::{
-    Comment, Commit, CommitRange, ForcePush, Note, PullRequest, ReviewState, Side, Thread,
+    Comment, Commit, CommitRange, ForcePush, Note, PullRequest, ReviewState, Seen, Side, Thread,
 };
 use crate::session::Revision;
 
@@ -291,6 +291,109 @@ impl Review {
             .find(|list| self.nav(*list).focus.is_focused(window))
     }
 
+    /// Whether the reviewer has yet to go to something.
+    pub(super) fn unseen(&self, what: &Seen) -> bool {
+        !self.seen.contains(&what.key())
+    }
+
+    pub(super) fn unseen_comment(&self, comment: &Comment) -> bool {
+        self.unseen(&Seen::Comment(comment.node_id.clone()))
+    }
+
+    /// Stops things counting as new, now and on later visits. Returns
+    /// whether any of them still did.
+    pub(super) fn see(&mut self, what: impl IntoIterator<Item = Seen>) -> bool {
+        let mut what: Vec<Seen> = what.into_iter().collect();
+        what.retain(|seen| self.seen.insert(seen.key()));
+        if what.is_empty() {
+            return false;
+        }
+        if let Err(error) = self.store.mark_seen(&self.reference, &what) {
+            log::warn!("saving what was seen failed: {error:#}");
+        }
+        true
+    }
+
+    /// Every comment of a thread is read with it.
+    pub(super) fn see_thread(&mut self, node_id: &str) -> bool {
+        let thread = self.threads.iter().find(|t| t.node_id == node_id);
+        let comments = thread.map(|t| t.comments.as_slice()).unwrap_or_default();
+        let seen: Vec<Seen> = comments
+            .iter()
+            .map(|c| Seen::Comment(c.node_id.clone()))
+            .collect();
+        self.see(seen)
+    }
+
+    /// Scrolling the diff takes the threads that were on screen as read.
+    pub(super) fn see_threads_in_view(&mut self, cx: &mut Context<Self>) {
+        let in_view = self.threads_in_view.borrow().clone();
+        let mut any = false;
+        for node_id in in_view {
+            any |= self.see_thread(&node_id);
+        }
+        if any {
+            cx.notify();
+        }
+    }
+
+    /// Going to a row of a list is seeing what it is a row for.
+    pub(super) fn see_row(&mut self, key: &RowKey) {
+        let pull = self.loaded.as_ref().map(|loaded| &loaded.pull);
+        let seen: Vec<Seen> = match key {
+            RowKey::Note(_) | RowKey::Draft(_) => return,
+            RowKey::Thread(ix) | RowKey::ThreadComment { thread_ix: ix, .. } => {
+                let Some(node_id) = self.threads.get(*ix).map(|t| t.node_id.clone()) else {
+                    return;
+                };
+                self.see_thread(&node_id);
+                return;
+            }
+            // A review, or a comment on the pull request with that id.
+            RowKey::Body(id) => {
+                let comments = pull.into_iter().flat_map(|pull| pull.comments.iter());
+                let comments = comments.filter(|c| c.id == *id);
+                let comments = comments.map(|c| Seen::Comment(c.node_id.clone()));
+                comments.chain([Seen::Review(*id)]).collect()
+            }
+            RowKey::Revision(Revision::Commit { commit, .. }) => {
+                vec![Seen::Commit(commit.sha.clone())]
+            }
+            RowKey::Revision(Revision::Push { from, to, .. }) => {
+                let commits = pull.map(|pull| pull.commits.as_slice()).unwrap_or_default();
+                let first = commits.iter().position(|c| c.parent.as_ref() == Some(from));
+                let last = commits.iter().position(|c| &c.sha == to);
+                match (first, last) {
+                    (Some(first), Some(last)) if first <= last => commits[first..=last]
+                        .iter()
+                        .map(|c| Seen::Commit(c.sha.clone()))
+                        .collect(),
+                    _ => return,
+                }
+            }
+            RowKey::Revision(Revision::ForcePush(push)) => {
+                vec![Seen::ForcePush(push.after.clone())]
+            }
+            // Everything the commits since then changed, in one diff.
+            RowKey::Revision(Revision::SinceLastVisit { .. }) => {
+                let since = self
+                    .loaded
+                    .as_ref()
+                    .and_then(|l| l.visit.previous_opened_at);
+                let (Some(pull), Some(since)) = (pull, since) else {
+                    return;
+                };
+                let commits = pull.commits.iter().filter(|c| c.date > since);
+                let pushes = pull.force_pushes.iter().filter(|f| f.at > since);
+                commits
+                    .map(|c| Seen::Commit(c.sha.clone()))
+                    .chain(pushes.map(|f| Seen::ForcePush(f.after.clone())))
+                    .collect()
+            }
+        };
+        self.see(seen);
+    }
+
     pub(super) fn toggle_body(&mut self, id: u64, cx: &mut Context<Self>) {
         if !self.expanded_activity.remove(&id) {
             self.expanded_activity.insert(id);
@@ -307,7 +410,11 @@ impl Review {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        match self.nav_mut(list).step(direction) {
+        let row = self.nav_mut(list).step(direction);
+        if let Some(key) = &row {
+            self.see_row(key);
+        }
+        match row {
             Some(RowKey::Note(id)) => self.jump_to_note(id, window, cx),
             Some(RowKey::Draft(id)) => self.jump_to_draft(id, window, cx),
             Some(RowKey::Thread(thread_ix) | RowKey::ThreadComment { thread_ix, .. }) => {
@@ -362,6 +469,7 @@ impl Review {
             .on_mouse_down(
                 gpui_kit::MouseButton::Left,
                 cx.listener(move |this, _, _, cx| {
+                    this.see_row(&key);
                     this.nav_mut(list).cursor = Some(key.clone());
                     cx.notify();
                 }),
@@ -635,8 +743,8 @@ impl Review {
                 rows.push(self.render_last_visit(since_last_visit.clone(), window, cx));
             }
             any_new |= new;
-            let fresh = new && event.actor() != viewer;
-            self.render_event(&mut rows, event, fresh, window, cx);
+            let theirs = new && event.actor() != viewer;
+            self.render_event(&mut rows, event, theirs, window, cx);
         }
         if rows.is_empty() {
             rows.push(plain(empty_message("Nothing has happened yet", cx)));
@@ -717,15 +825,20 @@ impl Review {
         (Some(key), row.into_any_element())
     }
 
+    /// The rows for something that happened. Those of them that are `new`,
+    /// someone else's since the last visit, are marked until the reviewer
+    /// has been to them.
     fn render_event(
         &self,
         rows: &mut Vec<(Option<RowKey>, AnyElement)>,
         event: &Event,
-        fresh: bool,
+        new: bool,
         window: &Window,
         cx: &mut Context<Self>,
     ) {
         let muted = cx.theme().muted_foreground;
+        let fresh_commit = |commit: &Commit| new && self.unseen(&Seen::Commit(commit.sha.clone()));
+        let fresh_comment = |comment: &DiffComment| new && self.unseen_comment(&comment.comment);
         let when = relative(event.at());
         match event {
             Event::Push {
@@ -744,6 +857,7 @@ impl Review {
                         commit: commit.clone(),
                     };
                     let id = SharedString::from(format!("activity-commit-{}", commit.sha));
+                    let fresh = fresh_commit(commit);
                     let (key, row) = self.revision_row(&revision, id, fresh, window, cx);
                     let row = row
                         .child(icon)
@@ -768,6 +882,7 @@ impl Review {
                     .min_w_0()
                     .child(event_title(author, &what, &when, cx));
                 let id = SharedString::from(format!("activity-push-{}", last.sha));
+                let fresh = commits.iter().any(|(_, commit)| fresh_commit(commit));
                 match &first.parent {
                     Some(parent) => {
                         let revision = Revision::Push {
@@ -793,6 +908,7 @@ impl Review {
                         commit: commit.clone(),
                     };
                     let id = SharedString::from(format!("activity-commit-{}", commit.sha));
+                    let fresh = fresh_commit(commit);
                     let (key, row) = self.revision_row(&revision, id, fresh, window, cx);
                     let row = row
                         .py_1()
@@ -803,6 +919,7 @@ impl Review {
             Event::ForcePush(f) => {
                 let revision = Revision::ForcePush(f.clone());
                 let id = SharedString::from(format!("activity-force-push-{}", f.after));
+                let fresh = new && self.unseen(&Seen::ForcePush(f.after.clone()));
                 let (key, row) = self.revision_row(&revision, id, fresh, window, cx);
                 let row = row
                     .child(event_icon(
@@ -839,10 +956,18 @@ impl Review {
                 comments,
             } => {
                 if let Some(comment) = event.lone_comment() {
+                    let fresh = fresh_comment(comment);
                     rows.push(self.render_diff_comment(comment, true, fresh, window, cx));
                     return;
                 }
                 let id = id.unwrap_or_default();
+                // With nothing of its own to read, a review is as new as
+                // the comments under it.
+                let fresh = if body.trim().is_empty() && !comments.is_empty() {
+                    comments.iter().any(fresh_comment)
+                } else {
+                    new && self.unseen(&Seen::Review(id))
+                };
                 rows.push(self.render_review(
                     List::Activity,
                     id,
@@ -856,11 +981,13 @@ impl Review {
                     cx,
                 ));
                 for comment in comments {
+                    let fresh = fresh_comment(comment);
                     let (key, row) = self.render_diff_comment(comment, false, fresh, window, cx);
                     rows.push((key, indented(row, cx)));
                 }
             }
             Event::Comment(c) => {
+                let fresh = new && self.unseen_comment(c);
                 rows.push(self.render_pull_comment(List::Activity, c, fresh, window, cx))
             }
         }
@@ -926,10 +1053,15 @@ impl Review {
             });
         let element_id = SharedString::from(format!("review-{id}-{}", at.as_second()));
         if !has_body {
+            // Nothing opens, but a click still takes it as read.
             return plain(
                 row(element_id, false, fresh, cx)
                     .child(event_icon(icon, color, cx))
                     .child(title)
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.see_row(&RowKey::Body(id));
+                        cx.notify();
+                    }))
                     .into_any_element(),
             );
         }
@@ -1027,8 +1159,15 @@ impl Review {
                         .text_color(cx.theme().foreground)
                         .child(comment.comment.author.clone()),
                 )
-                .child(div().flex_none().text_color(muted).child(verb))
+                // There isn't room to say both, and that it's settled is
+                // the one that matters.
+                .when(!thread.resolved, |this| {
+                    this.child(div().flex_none().text_color(muted).child(verb))
+                })
                 .child(location)
+                .when(thread.resolved, |this| {
+                    this.child(div().flex_none().text_color(muted).child("· resolved"))
+                })
                 .child(div().flex_1())
                 .child(
                     div()
@@ -1050,13 +1189,17 @@ impl Review {
         let active = self.thread_cursor == Some(thread_ix);
         let row = self
             .row(List::Activity, key.clone(), id, active, fresh, window, cx)
+            // Settled, so it stands back from what is still open.
+            .when(thread.resolved, |this| this.opacity(0.55))
             .when(alone, |this| {
                 this.child(event_icon(
-                    Icon::new(if comment.reply {
-                        gpui_kit::assets::IconName::Reply
+                    if thread.resolved {
+                        Icon::new(IconName::CircleCheck)
+                    } else if comment.reply {
+                        Icon::new(gpui_kit::assets::IconName::Reply)
                     } else {
-                        gpui_kit::assets::IconName::MessageSquarePlus
-                    }),
+                        Icon::new(gpui_kit::assets::IconName::MessageSquarePlus)
+                    },
                     if thread.resolved {
                         muted
                     } else {
@@ -1155,12 +1298,24 @@ pub(super) fn row(
         .items_start()
         .border_b_1()
         .border_color(cx.theme().sidebar_border)
+        .relative()
         .when(active, |this| this.bg(cx.theme().list_active))
-        .when(fresh, |this| {
-            this.border_l_2().border_color(cx.theme().primary)
-        })
+        .when(fresh, |this| this.child(fresh_dot(cx)))
         .hover(|this| this.bg(cx.theme().list_hover))
         .cursor_pointer()
+}
+
+/// The mark on a row for something new that the reviewer hasn't been to. A
+/// dot in the margin, so that it can't be taken for the bar that marks the
+/// row the diff is on.
+fn fresh_dot(cx: &App) -> gpui_kit::Div {
+    div()
+        .absolute()
+        .left_1()
+        .top_3p5()
+        .size_1p5()
+        .rounded_full()
+        .bg(cx.theme().primary)
 }
 
 pub(super) fn event_icon(icon: Icon, color: Hsla, _cx: &App) -> AnyElement {

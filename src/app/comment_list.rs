@@ -15,7 +15,7 @@ use super::activity::{List, RowKey, empty_message, event_icon, jump_icon, plain}
 use super::comments::avatar;
 use super::review::{Review, ReviewEvent};
 use crate::format::{count, preview, relative, split_path};
-use crate::model::{ChangedFile, Comment, DraftComment, Note, Review as PullReview, Thread};
+use crate::model::{ChangedFile, Comment, DraftComment, Note, Review as PullReview, Seen, Thread};
 
 /// Something written on a file's lines.
 enum Entry<'a> {
@@ -197,6 +197,7 @@ impl Review {
             None => 0,
         };
         self.comment_list.cursor = Some(keys[next].clone());
+        self.see_row(&keys[next]);
         self.comment_list_follow = true;
         match keys[next] {
             RowKey::Thread(ix) => self.jump_to_thread(ix, cx),
@@ -256,7 +257,9 @@ impl Review {
             for entry in entries {
                 rows.push(match entry {
                     Entry::Thread(ix, thread) => {
-                        let fresh = filter.thread_is_new(thread);
+                        let mut comments = thread.comments.iter();
+                        let fresh = comments
+                            .any(|c| is_new(c.created_at, &c.author) && self.unseen_comment(c));
                         let pending = drafts
                             .iter()
                             .any(|d| d.reply_to.as_deref() == Some(thread.node_id.as_str()));
@@ -289,12 +292,13 @@ impl Review {
                     &review.body,
                     0,
                     at,
-                    is_new(at, &review.author),
+                    is_new(at, &review.author) && self.unseen(&Seen::Review(review.id)),
                     window,
                     cx,
                 ),
                 General::Comment(comment) => {
-                    let fresh = is_new(comment.created_at, &comment.author);
+                    let fresh =
+                        is_new(comment.created_at, &comment.author) && self.unseen_comment(comment);
                     self.render_pull_comment(List::Comments, comment, fresh, window, cx)
                 }
             });

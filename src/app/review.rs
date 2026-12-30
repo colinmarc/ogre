@@ -20,7 +20,7 @@ use gpui_kit::{
 };
 
 use super::activity::{ListNav, RowKey};
-use super::comments::{AnnotationModel, CommentBodies, CommentEditor, EditorTarget};
+use super::comments::{AnnotationModel, CommentBodies, CommentEditor, EditorTarget, InView};
 use super::lsp_view::LspView;
 use super::peek::{Peek, PeekStack};
 use super::revisions::{RevisionCache, ShownRevision};
@@ -95,6 +95,13 @@ pub struct Review {
     pub(super) header_visible: bool,
     pub(super) body_visible: bool,
     pub(super) thread_cursor: Option<usize>,
+    /// What is new that the reviewer has been to, by [`Seen::key`]. It is
+    /// kept in the store, so it holds for later visits too.
+    ///
+    /// [`Seen::key`]: crate::model::Seen::key
+    pub(super) seen: HashSet<String>,
+    /// The threads the diff last drew where they could be read.
+    pub(super) threads_in_view: InView,
     pub(super) lsp: LspView,
     /// Definitions and references opened beneath the diff.
     pub(super) peeks: PeekStack<Peek>,
@@ -171,13 +178,19 @@ impl Review {
             cx.on_focus(&comments_focus, window, |_, _, cx| cx.notify()),
             cx.on_blur(&comments_focus, window, |_, _, cx| cx.notify()),
             cx.observe(&diff, |this, _, cx| this.diff_changed(cx)),
-            cx.subscribe(&diff, |this, _, event: &DiffEvent, cx| {
-                if let DiffEvent::SelectionChanged(Some(range)) = event {
+            cx.subscribe(&diff, |this, _, event: &DiffEvent, cx| match event {
+                DiffEvent::SelectionChanged(Some(range)) => {
                     this.selected_file = Some(range.path().clone());
                     cx.notify();
                 }
+                DiffEvent::Scrolled => this.see_threads_in_view(cx),
+                _ => {}
             }),
         ];
+        let seen = store.seen(&reference).unwrap_or_else(|error| {
+            log::warn!("loading what was seen failed: {error:#}");
+            HashSet::new()
+        });
         let mut this = Self {
             client,
             store,
@@ -221,6 +234,8 @@ impl Review {
             header_visible: true,
             body_visible: false,
             thread_cursor: None,
+            seen,
+            threads_in_view: InView::default(),
             lsp: LspView::default(),
             peeks: PeekStack::default(),
             generation: 0,
@@ -885,6 +900,7 @@ impl Review {
             None => 0,
         };
         let (thread_ix, position) = positions[next].clone();
+        self.see_row(&RowKey::Thread(thread_ix));
         self.thread_cursor = Some(thread_ix);
         self.reveal_thread(thread_ix, position, cx);
     }
@@ -1228,6 +1244,8 @@ impl Review {
         }
         let (comments, changed) = self.sync_comments(cx);
         self.search_shown_again(changed, cx);
+        // Drawing the diff fills it in again.
+        self.threads_in_view = InView::default();
         let model = AnnotationModel::build(self, cx);
         let previews = self.markdown_preview_texts(cx);
         let mut annotations: Vec<_> = previews

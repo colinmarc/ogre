@@ -12,7 +12,7 @@ use gpui_kit::{
 };
 
 use super::review::{Review, ReviewEvent};
-use crate::model::{Comment, Reaction};
+use crate::model::{Comment, Reaction, Seen};
 
 impl Review {
     /// Leaves the viewer's reaction on a comment, or takes it back. It shows
@@ -23,6 +23,7 @@ impl Review {
             return;
         }
         self.record_reaction(&key.0, reaction, on);
+        self.see([Seen::Comment(key.0.clone())]);
         self.busy_reactions.insert(key.clone());
         cx.notify();
         let client = self.client.clone();

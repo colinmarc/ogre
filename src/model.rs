@@ -216,6 +216,30 @@ pub struct Thread {
     pub comments: Vec<Comment>,
 }
 
+/// Something on a pull request that the reviewer has been to, which stops
+/// it counting as new.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub enum Seen {
+    /// A comment, by its node id.
+    Comment(String),
+    Review(u64),
+    Commit(String),
+    /// A force-push, by the commit it left the branch on.
+    ForcePush(String),
+}
+
+impl Seen {
+    /// What it is kept under.
+    pub fn key(&self) -> String {
+        match self {
+            Seen::Comment(node_id) => format!("comment:{node_id}"),
+            Seen::Review(id) => format!("review:{id}"),
+            Seen::Commit(sha) => format!("commit:{sha}"),
+            Seen::ForcePush(sha) => format!("force-push:{sha}"),
+        }
+    }
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Comment {
     pub id: u64,

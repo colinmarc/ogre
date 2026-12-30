@@ -8,7 +8,7 @@ use rusqlite::{Connection, OptionalExtension as _, params};
 
 use crate::config::DiffLayout;
 use crate::model::{
-    CommitRange, DraftComment, Note, NoteLocation, Priority, PullRef, ReviewVerdict, Side,
+    CommitRange, DraftComment, Note, NoteLocation, Priority, PullRef, ReviewVerdict, Seen, Side,
 };
 
 const VISIT_ROTATION: SignedDuration = SignedDuration::from_mins(20);
@@ -263,6 +263,30 @@ impl Store {
                     "DELETE FROM viewed_files WHERE pull = ?1 AND path = ?2",
                     params![key, path],
                 )?;
+            }
+            Ok(())
+        })
+    }
+
+    /// What is new on the pull request that the reviewer has been to, each
+    /// by its [`Seen::key`].
+    pub fn seen(&self, pull: &PullRef) -> Result<HashSet<String>> {
+        let key = pull.to_string();
+        self.with(|c| {
+            let mut statement = c.prepare("SELECT item FROM seen WHERE pull = ?1")?;
+            let rows = statement.query_map(params![key], |row| row.get::<_, String>(0))?;
+            Ok(rows.collect::<std::result::Result<HashSet<_>, _>>()?)
+        })
+    }
+
+    pub fn mark_seen(&self, pull: &PullRef, items: &[Seen]) -> Result<()> {
+        let key = pull.to_string();
+        let now = Timestamp::now().to_string();
+        self.with(|c| {
+            let mut statement =
+                c.prepare("INSERT OR IGNORE INTO seen (pull, item, seen_at) VALUES (?1, ?2, ?3)")?;
+            for item in items {
+                statement.execute(params![key, item.key(), now])?;
             }
             Ok(())
         })
@@ -568,6 +592,12 @@ CREATE TABLE IF NOT EXISTS viewed_files (
     viewed_at TEXT NOT NULL,
     PRIMARY KEY (pull, path)
 );
+CREATE TABLE IF NOT EXISTS seen (
+    pull TEXT NOT NULL,
+    item TEXT NOT NULL,
+    seen_at TEXT NOT NULL,
+    PRIMARY KEY (pull, item)
+);
 CREATE TABLE IF NOT EXISTS drafts (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     pull TEXT NOT NULL,
@@ -783,6 +813,28 @@ mod tests {
         let (opened, head) = store.last_visit(&pull())?.unwrap();
         assert!(opened > old);
         assert_eq!(head.as_deref(), Some("one"));
+        Ok(())
+    }
+
+    #[test]
+    fn what_was_seen_is_kept_for_its_pull_request() -> Result<()> {
+        let store = Store::open_in_memory()?;
+        let comment = Seen::Comment("node".into());
+        store.mark_seen(&pull(), &[comment.clone(), Seen::Review(7)])?;
+        store.mark_seen(&pull(), std::slice::from_ref(&comment))?;
+        let seen = store.seen(&pull())?;
+        assert_eq!(seen.len(), 2);
+        assert!(seen.contains(&comment.key()) && seen.contains(&Seen::Review(7).key()));
+        // A commit and a force-push that ends on it are told apart.
+        assert_ne!(
+            Seen::Commit("abc".into()).key(),
+            Seen::ForcePush("abc".into()).key()
+        );
+        let other = PullRef {
+            number: 2,
+            ..pull()
+        };
+        assert!(store.seen(&other)?.is_empty());
         Ok(())
     }
 
